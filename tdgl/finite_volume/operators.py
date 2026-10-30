@@ -26,9 +26,10 @@ def _get_spmatrix_offsets_cupy(spmatrix, i, j):
     # See _set_many() at
     # https://github.com/cupy/cupy/blob/5c32e40af32f6f9627e09d47ecfeb7e9281ccab2/cupyx/scipy/sparse/_compressed.py#L525
     i, j, M, N = spmatrix._prepare_indices(i, j)
+    # The offsets ride in the matrix data, and float32 merges them above 2**24 nonzeros.
     new_sp = csr_matrix(
         (
-            cupy.arange(spmatrix.nnz, dtype=cupy.float32),
+            cupy.arange(spmatrix.nnz, dtype=cupy.float64),
             spmatrix.indices,
             spmatrix.indptr,
         ),
