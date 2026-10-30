@@ -21,46 +21,6 @@ from ..solver.options import SolverOptionsError, SparseSolver
 from .mesh import Mesh
 
 
-def _get_spmatrix_offsets_cupy(spmatrix, i, j):
-    """Calculates the sparse matrix offsets for a set of rows ``i`` and columns ``j``."""
-    # See _set_many() at
-    # https://github.com/cupy/cupy/blob/5c32e40af32f6f9627e09d47ecfeb7e9281ccab2/cupyx/scipy/sparse/_compressed.py#L525
-    i, j, M, N = spmatrix._prepare_indices(i, j)
-    new_sp = csr_matrix(
-        (
-            cupy.arange(spmatrix.nnz, dtype=cupy.float32),
-            spmatrix.indices,
-            spmatrix.indptr,
-        ),
-        shape=(M, N),
-    )
-    offsets = new_sp._get_arrayXarray(i, j, not_found_val=-1).astype(cupy.int32).ravel()
-    return offsets, (i, j, M, N)
-
-
-def _spmatrix_set_many(spmatrix, i, j, x):
-    """spmatrix.__setitem__()"""
-    if sp.issparse(spmatrix):
-        spmatrix[i, j] = x
-        return
-
-    i, j = spmatrix._swap(i, j)
-    offsets, (i, j, M, N) = _get_spmatrix_offsets_cupy(spmatrix, i, j)
-
-    mask = offsets > -1
-    # update where possible
-    spmatrix.data[offsets[mask]] = x[mask]
-
-    if not mask.all():
-        # only insertions remain
-        mask = ~mask
-        i = i[mask]
-        i[i < 0] += M
-        j = j[mask]
-        j[j < 0] += N
-        spmatrix._insert_many(i, j, x[mask])
-
-
 def build_divergence(mesh: Mesh) -> sp.csr_array:
     """Build the divergence matrix that takes the divergence of a function living
     on the edges onto the sites.
@@ -485,8 +445,7 @@ class MeshOperators:
             values = self.gradient_weights * link_variables
             rows = self.gradient_link_rows
             cols = self.gradient_link_cols
-            # self.psi_gradient[rows, cols] = values
-            _spmatrix_set_many(self.psi_gradient, rows, cols, values)
+            self.psi_gradient[rows, cols] = values
             # Update Laplacian for psi
             areas = self.areas
             weights = self.laplacian_weights
@@ -505,8 +464,7 @@ class MeshOperators:
             else:
                 rows = self.laplacian_link_rows
                 cols = self.laplacian_link_cols
-            # self.psi_laplacian[rows, cols] = values
-            _spmatrix_set_many(self.psi_laplacian, rows, cols, values)
+            self.psi_laplacian[rows, cols] = values
 
     def psi_laplacian_csr(self) -> sp.csr_array:
         """The psi Laplacian as CSR, rebuilt only after the link variables change."""
