@@ -1,3 +1,6 @@
+import copy
+import pickle
+
 import numpy as np
 import pytest
 from matplotlib.tri import LinearTriInterpolator, Triangulation
@@ -65,3 +68,12 @@ def test_triangulation_follows_mesh_and_xi():
     device.layer.coherence_length = 0.2
     assert device.triangulation is not tri
     assert np.allclose(device.triangulation.x, 0.2 * device.mesh.sites[:, 0])
+
+
+def test_device_pickles_after_interpolation(device, solutions):
+    sol = solutions[0]
+    sol.polygon_fluxoid(box(1, 1), with_units=False)
+    for dev in (device, sol.device):
+        for clone in (pickle.loads(pickle.dumps(dev)), copy.deepcopy(dev)):
+            assert clone == dev
+            assert np.array_equal(clone.triangulation.x, dev.triangulation.x)

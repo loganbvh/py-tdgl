@@ -374,6 +374,14 @@ class Device:
             return np.where(mask)[0]
         return mask
 
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        # A matplotlib triangulation with a trifinder cannot be pickled.
+        # It is rebuilt from the mesh on demand.
+        state["_triangulation"] = None
+        state["_triangulation_key"] = None
+        return state
+
     def copy(self, with_mesh: bool = True) -> "Device":
         """Copy this Device to create a new one.
 
