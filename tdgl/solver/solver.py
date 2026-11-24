@@ -273,6 +273,9 @@ class TDGLSolver:
         # Cache the terminal current densities at each time step.
         # Only update the mu boundary conditions if the current has changed.
         self.terminal_current_densities = {name: 0 for name in self.terminal_names}
+        # Constant terminal currents set the mu boundary condition once.
+        self._constant_currents = not callable(terminal_currents)
+        self._mu_boundary_current = False
 
         # Construct finite-volume operators
         terminal_psi = options.terminal_psi
@@ -304,6 +307,13 @@ class TDGLSolver:
         if terminal_psi is not None:
             self.fixed_mask[normal_boundary_index] = True
         self.implicit_iterations = 0
+        self._epsilon_key = None
+        self._epsilon_sites = None
+        # max |d|psi|^2| of the last explicit fused step, from psi_step
+        self._d_psi_sq = np.full(1, np.nan)
+        self._old_sq_buffer = None
+        self._edges0 = np.ascontiguousarray(mesh.edge_mesh.edges[:, 0])
+        self._no_dA_dt = np.empty(0, dtype=float)
 
         # Initialize the order parameter and electric potential
         psi_init = np.ones(len(mesh.sites), dtype=np.complex128)
@@ -527,7 +537,12 @@ class TDGLSolver:
         """:meth:`adaptive_euler_step` through :func:`kernels.psi_step`."""
         options = self.options
         lap = self.operators.psi_laplacian_csr()
-        epsilon = np.broadcast_to(np.asarray(epsilon, dtype=float), psi.shape)
+        if epsilon is not self._epsilon_key:
+            self._epsilon_key = epsilon
+            self._epsilon_sites = np.broadcast_to(
+                np.asarray(epsilon, dtype=float), psi.shape
+            )
+        epsilon = self._epsilon_sites
         new_psi = np.empty_like(psi)
         new_sq = np.empty(psi.shape, dtype=float)
 
@@ -546,6 +561,7 @@ class TDGLSolver:
                     lap.data,
                     new_psi,
                     new_sq,
+                    self._d_psi_sq,
                 )
             a = dt / self.u
             s = np.sqrt(1 + self.gamma**2 * abs_sq_psi)
@@ -616,21 +632,11 @@ class TDGLSolver:
         use_cupy_solver = options.sparse_solver is SparseSolver.CUPY
         operators = self.operators
         # Compute the supercurrent, scalar potential, and normal current
-        if self.fused:
-            grad = operators.psi_gradient
-            supercurrent = np.empty(len(operators.edges), dtype=float)
-            kernels.supercurrent(
-                psi,
-                operators.edges[:, 0],
-                grad.indptr,
-                grad.indices,
-                grad.data,
-                supercurrent,
-            )
-        else:
-            supercurrent = operators.get_supercurrent(psi)
         if self._mu_boundary_term is None:
             self._mu_boundary_term = operators.mu_boundary_laplacian @ self.mu_boundary
+        if self.fused:
+            return self._fused_observables(psi, dA_dt)
+        supercurrent = operators.get_supercurrent(psi)
         rhs = (operators.divergence @ (supercurrent - dA_dt)) - self._mu_boundary_term
         if use_cupy and not use_cupy_solver:
             rhs = cupy.asnumpy(rhs)
@@ -638,6 +644,47 @@ class TDGLSolver:
         if use_cupy and not use_cupy_solver:
             mu = cupy.asarray(mu)
         normal_current = -(operators.mu_gradient @ mu) - dA_dt
+        return mu, supercurrent, normal_current
+
+    def _fused_observables(
+        self, psi: np.ndarray, dA_dt: Union[float, np.ndarray]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """:meth:`solve_for_observables` through the fused numba kernels."""
+        operators = self.operators
+        if np.ndim(dA_dt) == 0 and dA_dt == 0:
+            dA_dt = self._no_dA_dt
+        else:
+            dA_dt = np.broadcast_to(np.asarray(dA_dt, dtype=float), (self.num_edges,))
+            dA_dt = np.ascontiguousarray(dA_dt)
+        grad = operators.psi_gradient
+        div = operators.divergence
+        supercurrent = np.empty(self.num_edges, dtype=float)
+        rhs = np.empty(len(psi), dtype=float)
+        kernels.supercurrent_and_mu_rhs(
+            psi,
+            self._edges0,
+            grad.indptr,
+            grad.indices,
+            grad.data,
+            div.indptr,
+            div.indices,
+            div.data,
+            dA_dt,
+            self._mu_boundary_term,
+            supercurrent,
+            rhs,
+        )
+        mu = operators.mu_solve(rhs)
+        mu_grad = operators.mu_gradient
+        normal_current = np.empty(self.num_edges, dtype=float)
+        kernels.normal_current(
+            mu,
+            mu_grad.indptr,
+            mu_grad.indices,
+            mu_grad.data,
+            dA_dt,
+            normal_current,
+        )
         return mu, supercurrent, normal_current
 
     def get_induced_vector_potential(
@@ -741,7 +788,9 @@ class TDGLSolver:
         prev_A_applied = A_applied = applied_vector_potential
 
         # Update the scalar potential boundary conditions.
-        self.update_mu_boundary(time)
+        if not self._mu_boundary_current:
+            self.update_mu_boundary(time)
+            self._mu_boundary_current = self._constant_currents
 
         # Update the applied vector potential.
         dA_dt = 0.0
@@ -767,7 +816,14 @@ class TDGLSolver:
             self.epsilon = self.update_epsilon(time)
 
         epsilon = self.epsilon
-        old_sq_psi = xp.absolute(psi) ** 2
+        if self.fused:
+            # Same values as np.absolute(psi) ** 2, without the temporaries.
+            if self._old_sq_buffer is None or self._old_sq_buffer.shape != psi.shape:
+                self._old_sq_buffer = np.empty(psi.shape, dtype=float)
+            old_sq_psi = np.absolute(psi, out=self._old_sq_buffer)
+            np.multiply(old_sq_psi, old_sq_psi, out=old_sq_psi)
+        else:
+            old_sq_psi = xp.absolute(psi) ** 2
         screening_error = np.inf
         A_induced_vals = [A_induced]
         velocity = [0.0]  # Velocity for Polyak's method
@@ -821,13 +877,18 @@ class TDGLSolver:
         if options.adaptive:
             # Compute the max abs change in |psi|^2, averaged over the adaptive window,
             # and use it to select a new time step.
-            self.d_psi_sq_vals.append(float(xp.absolute(abs_sq_psi - old_sq_psi).max()))
+            if self.fused and not self.implicit:
+                d_psi_sq = float(self._d_psi_sq[0])
+            else:
+                d_psi_sq = float(xp.absolute(abs_sq_psi - old_sq_psi).max())
+            self.d_psi_sq_vals.append(d_psi_sq)
             window = options.adaptive_window
             if step > window:
                 new_dt = options.dt_init / max(
                     1e-10, np.mean(self.d_psi_sq_vals[-window:])
                 )
-                self.tentative_dt = np.clip(0.5 * (new_dt + dt), 0, self.dt_max)
+                # min/max is np.clip for a scalar, NaN included, without its overhead.
+                self.tentative_dt = min(max(0.5 * (new_dt + dt), 0), self.dt_max)
 
         results = [dt, psi, mu, supercurrent, normal_current, A_induced]
         if self.dynamic_vector_potential:
