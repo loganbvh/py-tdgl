@@ -253,16 +253,17 @@ class Mesh:
         Returns:
             A new :class:`tdgl.finite_volume.Mesh` with relaxed vertex positions.
         """
-        mesh = self
-        elements = mesh.elements
+        if iterations < 1:
+            return self
+        elements = self.elements
+        # The topology does not change, so edges and boundary are computed once.
         edges, _ = get_edges(elements)
-        n = len(mesh.sites)
+        n = len(self.sites)
         shape = (n, 2)
-        boundary = mesh.boundary_indices
-        for i in range(iterations):
-            sites = mesh.sites
-            num_neighbors = np.bincount(edges.ravel(), minlength=shape[0])
-
+        boundary = self.boundary_indices
+        num_neighbors = np.bincount(edges.ravel(), minlength=shape[0])
+        sites = self.sites
+        for _ in range(iterations):
             new_sites = np.zeros(shape)
             vals = sites[edges[:, 1]].T
             new_sites += np.array(
@@ -275,12 +276,8 @@ class Mesh:
             new_sites /= num_neighbors[:, np.newaxis]
             # reset boundary points
             new_sites[boundary] = sites[boundary]
-            mesh = Mesh.from_triangulation(
-                new_sites,
-                elements,
-                create_submesh=(create_submesh and (i == (iterations - 1))),
-            )
-        return mesh
+            sites = new_sites
+        return Mesh.from_triangulation(sites, elements, create_submesh=create_submesh)
 
     def plot(
         self,
