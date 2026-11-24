@@ -117,8 +117,10 @@ def test_dual_edge_lengths_match_reference(raw_mesh):
     mesh = raw_mesh.smooth(3, create_submesh=True)
     em = mesh.edge_mesh
     args = (em.centers, mesh.elements, mesh.dual_sites, em.edges, len(mesh.sites))
-    assert np.array_equal(
-        get_dual_edge_lengths(*args), reference_dual_edge_lengths(*args)
+    # The reference takes each norm through BLAS, which can round the last bit
+    # differently from the vectorized norm, e.g. with AVX-512 kernels.
+    np.testing.assert_allclose(
+        get_dual_edge_lengths(*args), reference_dual_edge_lengths(*args), rtol=1e-15
     )
     # The edge order is arbitrary.
     perm = np.random.default_rng(0).permutation(len(em.edges))
@@ -129,6 +131,6 @@ def test_dual_edge_lengths_match_reference(raw_mesh):
         em.edges[perm][:, ::-1],
         len(mesh.sites),
     )
-    assert np.array_equal(
-        get_dual_edge_lengths(*args), reference_dual_edge_lengths(*args)
+    np.testing.assert_allclose(
+        get_dual_edge_lengths(*args), reference_dual_edge_lengths(*args), rtol=1e-15
     )
