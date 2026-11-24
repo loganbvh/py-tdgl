@@ -24,7 +24,14 @@ def get_edges(elements: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """
     edges = np.concatenate([elements[:, e] for e in [(0, 1), (1, 2), (2, 0)]])
     edges = np.sort(edges, axis=1)
-    edges, counts = np.unique(edges, return_counts=True, axis=0)
+    if len(edges) == 0:
+        return edges, np.zeros(0, dtype=bool)
+    # A 1D key sorts in the same order as the rows, and np.unique on it is much
+    # faster than np.unique(..., axis=0).
+    n = np.int64(edges.max()) + 1
+    keys = edges[:, 0].astype(np.int64) * n + edges[:, 1]
+    keys, counts = np.unique(keys, return_counts=True)
+    edges = np.stack([keys // n, keys % n], axis=1).astype(edges.dtype, copy=False)
     return edges, counts == 1
 
 
