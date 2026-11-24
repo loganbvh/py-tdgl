@@ -112,6 +112,8 @@ class Device:
 
         self.mesh: Optional[Mesh] = None
         self._triangulation: Optional[Triangulation] = None
+        # The (mesh, coherence_length) that self._triangulation was built for.
+        self._triangulation_key: Optional[Tuple[Mesh, float]] = None
 
     @property
     def length_units(self) -> str:
@@ -212,11 +214,18 @@ class Device:
         """Matplotlib triangulation of the mesh."""
         if self.mesh is None:
             return None
-        if self._triangulation is None:
-            xi = self.layer.coherence_length
+        xi = self.layer.coherence_length
+        key = self._triangulation_key
+        if (
+            self._triangulation is None
+            or key is None
+            or key[0] is not self.mesh
+            or key[1] != xi
+        ):
             sites = xi * self.mesh.sites
             triangles = self.mesh.elements
             self._triangulation = Triangulation(sites[:, 0], sites[:, 1], triangles)
+            self._triangulation_key = (self.mesh, xi)
         return self._triangulation
 
     def terminal_info(self) -> Tuple[TerminalInfo, ...]:
@@ -392,6 +401,10 @@ class Device:
         )
         if with_mesh and self.mesh is not None:
             device.mesh = self.mesh
+            # Sharing the triangulation also shares the trifinder that
+            # matplotlib builds on it lazily, which is slow for large meshes.
+            device._triangulation = self._triangulation
+            device._triangulation_key = self._triangulation_key
         return device
 
     def _warn_if_mesh_exist(self, method: str) -> None:
