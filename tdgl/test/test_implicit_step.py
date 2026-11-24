@@ -1,3 +1,4 @@
+import numba
 import numpy as np
 import pytest
 
@@ -61,3 +62,94 @@ def test_implicit_requires_fused_cpu():
     )
     with pytest.raises(tdgl.solver.options.SolverOptionsError):
         options.validate()
+
+
+def _implicit_system(strip_device, seed=0):
+    from tdgl.finite_volume.operators import build_laplacian
+
+    rng = np.random.default_rng(seed)
+    mesh = strip_device.mesh
+    n = len(mesh.sites)
+    A = np.zeros((len(mesh.edge_mesh.edges), 2))
+    A[:, 0] = 0.3 * mesh.edge_mesh.centers[:, 1]
+    lap, _ = build_laplacian(mesh, link_exponents=A)
+    lap = lap.tocsr()
+    lap.sort_indices()
+    fixed = np.zeros(n, dtype=bool)
+    fixed[rng.choice(n, 20, replace=False)] = True
+    s = np.sqrt(1 + rng.random(n))
+    rhs = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    x0 = rhs + 0.1 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    # As in the solver: the guess holds the Dirichlet values on fixed rows.
+    x0[fixed] = rhs[fixed]
+    return lap, fixed, s, rhs, x0
+
+
+def _reference_bicgstab(lap, fixed, a, s, rhs, x0, rtol, maxiter):
+    # Unfused Jacobi-preconditioned BiCGSTAB with the kernel's stopping rule
+    import scipy.sparse as sp
+
+    scale = np.where(fixed, 0.0, a * s)
+    A = (sp.eye(len(rhs), format="csr") - sp.diags_array(scale) @ lap).tocsr()
+    dinv = 1 / A.diagonal()
+    bn = np.linalg.norm(rhs)
+    x = x0.copy()
+    r = rhs - A @ x
+    if np.linalg.norm(r) / bn <= rtol:
+        return x, 0
+    r0 = r.copy()
+    rho = alpha = omega = 1.0
+    v = p = np.zeros_like(rhs)
+    for it in range(1, maxiter + 1):
+        rho_new = np.vdot(r0, r)
+        beta = (rho_new / rho) * (alpha / omega)
+        rho = rho_new
+        p = r + beta * (p - omega * v)
+        y = dinv * p
+        v = A @ y
+        alpha = rho / np.vdot(r0, v)
+        sv = r - alpha * v
+        if np.linalg.norm(sv) / bn <= rtol:
+            return x + alpha * y, it
+        z = dinv * sv
+        t = A @ z
+        omega = np.vdot(t, sv) / np.vdot(t, t)
+        x = x + alpha * y + omega * z
+        r = sv - omega * t
+        if np.linalg.norm(r) / bn <= rtol:
+            return x, it
+    return x, maxiter
+
+
+@pytest.mark.parametrize("a", [0.01, 1.0])
+def test_fused_implicit_solve_matches_reference(strip_device, a):
+    from tdgl.solver import kernels
+
+    lap, fixed, s, rhs, x0 = _implicit_system(strip_device)
+    rtol = 1e-10
+    x_ref, its_ref = _reference_bicgstab(lap, fixed, a, s, rhs, x0, rtol, 1000)
+    work = np.full((kernels.IMPLICIT_WORK_ROWS, len(rhs)), np.nan, dtype=complex)
+    x = x0.copy()
+    args = (a, s, fixed, lap.indptr, lap.indices, lap.data, rtol, 1000)
+    its, res = kernels.implicit_laplacian_solve_into(rhs, x, *args, work)
+    # Over many iterations BiCGSTAB amplifies the different summation order of NumPy, so compare at tolerance level.
+    assert its > 0 and abs(its - its_ref) <= max(2, its_ref // 5)
+    assert res <= rtol
+    scale = np.where(fixed, 0.0, a * s)
+    true_res = rhs - (x - scale * (lap @ x))
+    assert np.linalg.norm(true_res) <= 1.01 * rtol * np.linalg.norm(rhs)
+    assert np.allclose(x, x_ref, rtol=0, atol=1e-8)
+    assert np.array_equal(x[fixed], rhs[fixed])
+    # Reusing the work array gives the same result, and so does the allocating wrapper. TBB hands out the prange
+    # chunks dynamically, so its reductions change between runs and BiCGSTAB amplifies that to the tolerance level.
+    x2 = x0.copy()
+    kernels.implicit_laplacian_solve_into(rhs, x2, *args, work)
+    x3, its3, res3 = kernels.implicit_laplacian_solve(rhs, x0, *args)
+    if numba.threading_layer() == "tbb":
+        assert np.allclose(x2, x, rtol=0, atol=1e-8)
+        assert np.allclose(x3, x, rtol=0, atol=1e-8)
+    else:
+        assert np.array_equal(x, x2) and np.array_equal(x, x3)
+        assert (its3, res3) == (its, res)
+    # A converged guess returns at once.
+    assert kernels.implicit_laplacian_solve_into(rhs, x2, *args, work)[0] == 0
