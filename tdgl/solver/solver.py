@@ -613,7 +613,10 @@ class TDGLSolver:
         """
         use_cupy = self.use_cupy
         options = self.options
-        use_cupy_solver = options.sparse_solver is SparseSolver.CUPY
+        use_cupy_solver = options.sparse_solver in (
+            SparseSolver.CUPY,
+            SparseSolver.CUDSS,
+        )
         operators = self.operators
         # Compute the supercurrent, scalar potential, and normal current
         if self.fused:

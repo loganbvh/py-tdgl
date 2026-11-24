@@ -1,5 +1,7 @@
+import ctypes
+import os
 import warnings
-from typing import Callable, Tuple, Union
+from typing import Callable, List, Tuple, Union
 
 import numpy as np
 import scipy.sparse as sp
@@ -290,6 +292,26 @@ class PardisoSolve:
         return x
 
 
+_MU_PIN = 0
+
+
+def _pinned_mu_matrix(mesh: Mesh, weights: np.ndarray) -> sp.csc_matrix:
+    """The positive definite ``-K`` with ``mu = 0`` pinned at site ``_MU_PIN``."""
+    edges = mesh.edge_mesh.edges
+    n = len(mesh.sites)
+    pin = _MU_PIN
+    keep = (edges[:, 0] != pin) & (edges[:, 1] != pin)
+    e0, e1, w = edges[keep, 0], edges[keep, 1], weights[keep]
+    diag = np.bincount(edges[:, 0], weights, minlength=n) + np.bincount(
+        edges[:, 1], weights, minlength=n
+    )
+    diag[pin] = 1.0
+    rows = np.concatenate([e0, e1, np.arange(n)])
+    cols = np.concatenate([e1, e0, np.arange(n)])
+    vals = np.concatenate([-w, -w, diag])
+    return sp.csc_matrix((vals, (rows, cols)), shape=(n, n))
+
+
 def build_symmetric_mu_solve(
     mesh: Mesh, weights: np.ndarray, sparse_solver: SparseSolver
 ) -> Callable:
@@ -300,19 +322,8 @@ def build_symmetric_mu_solve(
     removed by pinning ``mu = 0`` at one site, which leaves a positive definite system: an LDL^T-like SuperLU in
     symmetric mode, or a PARDISO Cholesky (mtype 2).
     """
-    edges = mesh.edge_mesh.edges
-    n = len(mesh.sites)
-    pin = 0
-    keep = (edges[:, 0] != pin) & (edges[:, 1] != pin)
-    e0, e1, w = edges[keep, 0], edges[keep, 1], weights[keep]
-    diag = np.bincount(edges[:, 0], weights, minlength=n) + np.bincount(
-        edges[:, 1], weights, minlength=n
-    )
-    diag[pin] = 1.0
-    rows = np.concatenate([e0, e1, np.arange(n)])
-    cols = np.concatenate([e1, e0, np.arange(n)])
-    vals = np.concatenate([-w, -w, diag])
-    S = sp.csc_matrix((vals, (rows, cols)), shape=(n, n))
+    S = _pinned_mu_matrix(mesh, weights)
+    pin = _MU_PIN
     areas = mesh.areas
 
     if sparse_solver is SparseSolver.PARDISO_SYM:
@@ -331,6 +342,90 @@ def build_symmetric_mu_solve(
         b[pin] = 0.0
         return inner(b)
 
+    return solve
+
+
+CUDSS_INSTALL_HINT = (
+    "Install it with 'pip install tdgl[cudss-cu13]' for CUDA 13"
+    " or 'pip install tdgl[cudss-cu12]' for CUDA 12, matching your CuPy wheel."
+)
+
+
+def _cudss_library_candidates(cuda_major: int) -> List[str]:
+    """Paths of ``libcudss`` in the ``nvidia-cudss-cu{cuda_major}`` wheel."""
+    try:
+        import nvidia  # type: ignore
+    except ImportError:
+        return []
+    # cuDSS 0.x ships libcudss.so.0 and 1.x ships libcudss.so.1, both in nvidia/cu{major}/lib.
+    return [
+        os.path.join(root, f"cu{cuda_major}", "lib", name)
+        for root in getattr(nvidia, "__path__", [])
+        for name in ("libcudss.so.0", "libcudss.so.1")
+    ]
+
+
+def _load_cudss(cuda_major: int, dlopen: Callable = ctypes.CDLL) -> Union[str, None]:
+    """Preload ``libcudss`` from the pip wheel that matches the CUDA major version of CuPy.
+
+    nvmath-python does not always find the wheel's library in a plain virtual environment, but it picks up a
+    library already loaded with ``RTLD_GLOBAL``. Returns the path loaded, or ``None`` to leave the search to
+    nvmath-python, for example for a system cuDSS on ``LD_LIBRARY_PATH``.
+    """
+    for path in _cudss_library_candidates(cuda_major):
+        if os.path.isfile(path):
+            dlopen(path, mode=ctypes.RTLD_GLOBAL)
+            return path
+    return None
+
+
+def build_cudss_mu_solve(mesh: Mesh, weights: np.ndarray) -> Callable:
+    """GPU solver for the scalar potential through cuDSS, via nvmath-python.
+
+    Factors the pinned matrix of :func:`build_symmetric_mu_solve` once on the GPU as SPD, so each call runs only
+    the cuDSS solve phase. Takes and returns CuPy arrays, so ``mu`` stays on the GPU.
+    """
+    if cupy is None:
+        raise SolverOptionsError(
+            "SparseSolver.CUDSS requires the CuPy Python package. " + CUDSS_INSTALL_HINT
+        )
+    try:
+        import nvmath  # type: ignore
+    except ImportError as exc:
+        raise SolverOptionsError(
+            "SparseSolver.CUDSS requires the nvmath-python package and cuDSS. "
+            + CUDSS_INSTALL_HINT
+        ) from exc
+
+    S = sp.csr_matrix(_pinned_mu_matrix(mesh, weights))
+    S.sort_indices()
+    pin = _MU_PIN
+    adv = nvmath.sparse.advanced
+    b = cupy.zeros(S.shape[0], dtype=float)
+    try:
+        _load_cudss(cupy.cuda.runtime.runtimeGetVersion() // 1000)
+        solver = adv.DirectSolver(
+            csr_matrix(S),
+            b,
+            options=adv.DirectSolverOptions(
+                sparse_system_type=adv.DirectSolverMatrixType.SPD
+            ),
+        )
+    except Exception as exc:
+        raise SolverOptionsError(
+            f"SparseSolver.CUDSS could not start cuDSS ({exc!r}). " + CUDSS_INSTALL_HINT
+        ) from exc
+    solver.plan()
+    solver.factorize()
+    areas = cupy.asarray(mesh.areas)
+
+    def solve(rhs):
+        # The solver reads b in place, and solve() returns its own buffer.
+        b[...] = -areas * rhs
+        b[pin] = 0.0
+        return solver.solve().copy()
+
+    solve.solver = solver  # keeps the cuDSS handles alive with the closure
     return solve
 
 
@@ -404,7 +499,16 @@ class MeshOperators:
             self.divergence = csr_matrix(self.divergence)
             self.areas = cupy.array(self.areas)
             self.edge_directions = cupy.array(self.edge_directions)
-        if self.sparse_solver is SparseSolver.CUPY:
+        if self.sparse_solver is SparseSolver.CUDSS:
+            if not self.use_cupy:
+                raise SolverOptionsError(
+                    "SparseSolver.CUDSS requires use_cupy=True,"
+                    " that is, SolverOptions.gpu = True."
+                )
+            self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
+            self.mu_laplacian_lu = None
+            self.mu_solve = build_cudss_mu_solve(mesh, self.laplacian_weights)
+        elif self.sparse_solver is SparseSolver.CUPY:
             if cupy is None:
                 raise SolverOptionsError(
                     "SparseSolver.CUPY requires the CuPy Python package, which"
