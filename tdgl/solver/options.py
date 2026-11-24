@@ -80,8 +80,8 @@ class SolverOptions:
             ``"direct"`` sums over all site and edge pairs, which costs time proportional to their product.
             ``"fft"`` uses a precorrected FFT: it spreads the currents onto a uniform grid, convolves them with
             ``1 / r`` by FFT, and replaces the grid's value with the exact sum for nearby site and edge pairs.
-            Its cost grows as ``N log N`` in the mesh size, after a one-time setup. It runs on the CPU, so with
-            ``gpu=True`` it copies the current density to the host and the result back at each screening iteration.
+            Its cost grows as ``N log N`` in the mesh size, after a one-time setup on the CPU. With ``gpu=True`` it
+            runs on the GPU.
         screening_fft_spacing: Grid spacing of the ``"fft"`` method, relative to the mean site spacing
             ``sqrt(mean(mesh.areas))``. A smaller spacing stores fewer near-field pairs but uses a larger grid.
         screening_fft_order: Nodes per dimension of the ``"fft"`` interpolation stencil. A higher order is

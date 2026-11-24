@@ -30,6 +30,7 @@ from . import kernels
 from .options import SolverOptions, SolverOptionsError, SparseSolver
 from .runner import DataHandler, Runner, RunningState
 from .screening import (
+    CupyFFTInducedVectorPotential,
     FFTInducedVectorPotential,
     get_A_induced_cupy,
     get_A_induced_numba,
@@ -354,9 +355,12 @@ class TDGLSolver:
                     f" {self._fft.near_field_nnz / self.num_edges:.1f} near-field"
                     f" pairs per edge, {self._fft.stored_bytes / 2**20:.1f} MiB stored."
                 )
-                # Host buffers, kept when the solver arrays move to the GPU.
-                self._fft_areas = self.areas
-                self._fft_A_induced = self.new_A_induced
+                if self.use_cupy:
+                    self._fft = CupyFFTInducedVectorPotential(self._fft)
+                    logger.info(
+                        "FFT screening runs on the GPU:"
+                        f" {self._fft.stored_bytes / 2**20:.1f} MiB on the device."
+                    )
             if self.use_cupy:
                 self.areas = cupy.asarray(self.areas)
                 self.edge_centers = cupy.asarray(self.edge_centers)
@@ -698,11 +702,7 @@ class TDGLSolver:
         sites = self.sites
         edge_centers = self.edge_centers
         if self._fft is not None:
-            if use_cupy:
-                J_site = cupy.asnumpy(J_site)
-            self._fft(J_site, self._fft_areas, self._fft_A_induced)
-            if use_cupy:
-                self.new_A_induced.set(self._fft_A_induced)
+            self._fft(J_site, areas, self.new_A_induced)
         elif use_cupy:
             threads_per_block = 512
             num_blocks = math.ceil(self.num_edges / threads_per_block)
