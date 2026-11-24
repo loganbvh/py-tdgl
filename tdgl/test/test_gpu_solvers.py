@@ -194,3 +194,55 @@ def test_cudss_mu_solve_repeated_rhs(transport_device):
         mu = cupy.asnumpy(gpu_solve(cupy.asarray(rhs)))
         ref = cpu_solve(rhs)
         assert np.max(np.abs(mu - ref)) < 1e-10 * np.max(np.abs(ref))
+
+
+@needs_gpu
+@pytest.mark.parametrize("time_dependent", [False, True])
+@pytest.mark.parametrize("terminal_psi", [0, None])
+def test_gpu_fused_step_matches_cpu(transport_device, time_dependent, terminal_psi):
+    kw = dict(time_dependent=time_dependent, terminal_psi=terminal_psi)
+    ref = _run(transport_device, sparse_solver="superlu_sym", **kw)
+    new = _run(transport_device, gpu=True, sparse_solver="superlu_sym", **kw)
+    _assert_same_trajectory(new, ref)
+
+
+@needs_gpu
+def test_gpu_fused_step_adaptive_matches_cpu(transport_device):
+    # Up to T = 0.4 the run includes the early retries but stops before the stability-edge retries near step
+    # 500, which depend on rounding and split even the CPU fused and unfused paths.
+    def run(**opts):
+        options = tdgl.SolverOptions(
+            solve_time=0.4,
+            sparse_solver="superlu_sym",
+            field_units="uT",
+            current_units="uA",
+            save_every=100,
+            **opts,
+        )
+        return tdgl.solve(
+            transport_device,
+            options,
+            applied_vector_potential=1,
+            terminal_currents=dict(source=5.0, drain=-5.0),
+        )
+
+    ref = run()
+    for new in (run(gpu=True), run(gpu=True, fused_kernels=False)):
+        assert np.allclose(new.dynamics.dt, ref.dynamics.dt, rtol=1e-9, atol=0)
+        _assert_same_trajectory(new, ref)
+
+
+@needs_cudss
+def test_gpu_fused_step_with_cudss(transport_device):
+    ref = _run(transport_device, sparse_solver="superlu_sym")
+    new = _run(transport_device, gpu=True, sparse_solver="cudss")
+    _assert_same_trajectory(new, ref)
+
+
+@needs_gpu
+def test_gpu_fused_step_fails_like_cpu(transport_device):
+    options = tdgl.SolverOptions(
+        solve_time=1, dt_init=10, dt_max=10, adaptive=False, gpu=True
+    )
+    with pytest.raises(RuntimeError, match="Solver failed to converge"):
+        tdgl.solve(transport_device, options, applied_vector_potential=1)
