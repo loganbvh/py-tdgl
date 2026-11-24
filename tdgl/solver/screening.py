@@ -67,7 +67,8 @@ if cupy is not None:
         """
         i, k = cupyx.jit.grid(2)
         if i < edge_centers.shape[0] and k < J_site.shape[1]:
-            tmp = 0.0
+            # cupyx.jit types a bare 0.0 as float32, so the sum would run in single precision.
+            tmp = cupy.float64(0.0)
             for j in cupyx.jit.range(sites.shape[0]):
                 dx = edge_centers[i, 0] - sites[j, 0]
                 dy = edge_centers[i, 1] - sites[j, 1]
