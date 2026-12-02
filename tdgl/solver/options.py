@@ -16,6 +16,7 @@ class SparseSolver(Enum):
     CUPY: str = "cupy"
     SUPERLU_SYM: str = "superlu_sym"
     PARDISO_SYM: str = "pardiso_sym"
+    CHOLMOD: str = "cholmod"
 
 
 @dataclass
@@ -42,10 +43,11 @@ class SolverOptions:
             to disk.
         gpu: Use the GPU via CuPy. This option requires a GPU and the
             CuPy Python package, which can be installed via pip.
-        sparse_solver: One of ``"superlu"``, ``"umfpack"``, ``"pardiso"``, ``"cupy"``, ``"superlu_sym"``, or
-            ``"pardiso_sym"``. The ``_sym`` solvers factor the symmetric (area-weighted) form of the scalar-potential
-            Laplacian with one site pinned to remove its constant null space, so ``mu`` differs from the other
-            solvers by a constant, which only rotates the global phase of ``psi``.
+        sparse_solver: One of ``"superlu"``, ``"umfpack"``, ``"pardiso"``, ``"cupy"``, ``"superlu_sym"``,
+            ``"pardiso_sym"``, or ``"cholmod"``. The ``_sym`` solvers and ``"cholmod"`` factor the symmetric
+            (area-weighted) form of the scalar-potential Laplacian with one site pinned to remove its constant null
+            space, so ``mu`` differs from the other solvers by a constant, which only rotates the global phase of
+            ``psi``. ``"cholmod"`` is a sparse Cholesky factorization and requires scikit-sparse >= 0.5.
             ``"umfpack"`` requires suitesparse, which can be installed via conda,
             and scikit-umfpack, which can be installed via pip. ``"pardiso"``
             requires an Intel CPU and the pypardiso package, which can be
@@ -189,6 +191,13 @@ class SolverOptions:
                 raise SolverOptionsError(
                     "SparseSolver.PARDISO requires an Intel CPU"
                     " and the pypardiso Python package."
+                )
+        if self.sparse_solver is SparseSolver.CHOLMOD:
+            try:
+                from sksparse.cholmod import cho_factor  # type: ignore # noqa: F401
+            except ImportError:
+                raise SolverOptionsError(
+                    "SparseSolver.CHOLMOD requires scikit-sparse >= 0.5."
                 )
         if self.sparse_solver is SparseSolver.CUPY:
             if not self.gpu:

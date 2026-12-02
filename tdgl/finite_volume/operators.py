@@ -17,6 +17,11 @@ try:
 except ImportError:
     pypardiso = None
 
+try:
+    from sksparse.cholmod import cho_factor  # type: ignore
+except ImportError:
+    cho_factor = None
+
 from ..solver.options import SolverOptionsError, SparseSolver
 from .mesh import Mesh
 
@@ -298,7 +303,7 @@ def build_symmetric_mu_solve(
     The ``mu`` Laplacian is ``D^-1 K`` with ``D`` the site areas and ``K`` the weighted graph Laplacian, so
     ``(D^-1 K) mu = r`` is ``(-K) mu = -D r`` with ``-K`` symmetric positive semidefinite. Its constant null space is
     removed by pinning ``mu = 0`` at one site, which leaves a positive definite system: an LDL^T-like SuperLU in
-    symmetric mode, or a PARDISO Cholesky (mtype 2).
+    symmetric mode, a PARDISO Cholesky (mtype 2), or a CHOLMOD Cholesky.
     """
     edges = mesh.edge_mesh.edges
     n = len(mesh.sites)
@@ -317,6 +322,15 @@ def build_symmetric_mu_solve(
 
     if sparse_solver is SparseSolver.PARDISO_SYM:
         inner = PardisoSolve(sp.triu(S, format="csr"), mtype=2)
+    elif sparse_solver is SparseSolver.CHOLMOD:
+        if cho_factor is None:
+            raise SolverOptionsError(
+                "SparseSolver.CHOLMOD requires scikit-sparse >= 0.5, which is not"
+                " installed. Install it with 'conda install -c conda-forge scikit-sparse'."
+            )
+        # The supernodal factor solved more slowly on 2D meshes.
+        factor = cho_factor(sp.triu(S, format="csc"), supernodal_mode="simplicial")
+        inner = factor.solve
     else:
         lu = sp.linalg.splu(
             S,
@@ -420,7 +434,11 @@ class MeshOperators:
             self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
             self.mu_laplacian_lu = None
             self.mu_solve = PardisoSolve(sp.csr_matrix(self.mu_laplacian), mtype=11)
-        elif self.sparse_solver in (SparseSolver.SUPERLU_SYM, SparseSolver.PARDISO_SYM):
+        elif self.sparse_solver in (
+            SparseSolver.SUPERLU_SYM,
+            SparseSolver.PARDISO_SYM,
+            SparseSolver.CHOLMOD,
+        ):
             self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
             self.mu_laplacian_lu = None
             self.mu_solve = build_symmetric_mu_solve(

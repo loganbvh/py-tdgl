@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 import tdgl
+from tdgl.solver.options import SolverOptionsError
 
 
 def _run(device, field, terminal_psi, **opts):
@@ -48,3 +49,29 @@ def test_symmetric_mu_solve_matches_superlu(transport_device, terminal_psi):
         np.unwrap(ref.dynamics.phase_difference(0, 1)),
         atol=1e-12,
     )
+
+
+def _has_cholmod():
+    try:
+        from sksparse.cholmod import cho_factor  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _has_cholmod(), reason="scikit-sparse >= 0.5 is not installed")
+def test_cholmod_mu_solve_matches_superlu_sym(transport_device):
+    ref = _run(transport_device, 1, 0, sparse_solver="superlu_sym")
+    new = _run(transport_device, 1, 0, sparse_solver="cholmod")
+    # Both pin the same site, so no gauge constant to remove. Round-off grows to about 3e-11 over the 4000 steps.
+    assert np.allclose(new.tdgl_data.psi, ref.tdgl_data.psi, rtol=0, atol=1e-9)
+    assert np.allclose(new.tdgl_data.mu, ref.tdgl_data.mu, rtol=0, atol=1e-9)
+
+
+def test_cholmod_missing_raises(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "sksparse", None)
+    monkeypatch.setitem(sys.modules, "sksparse.cholmod", None)
+    with pytest.raises(SolverOptionsError, match="scikit-sparse"):
+        tdgl.SolverOptions(solve_time=1, sparse_solver="cholmod").validate()

@@ -104,6 +104,10 @@ EXTRAS_REQUIRE = {
     "visualization": [
         "meshio",
     ],
+    # Needs the SuiteSparse libraries and headers, conda-forge ships a binary
+    "cholmod": [
+        "scikit-sparse>=0.5",
+    ],
     "docs": [
         "IPython",
         # https://github.com/readthedocs/sphinx_rtd_theme/issues/1115
