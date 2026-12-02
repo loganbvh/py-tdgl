@@ -76,6 +76,18 @@ class SolverOptions:
             unstable, since ``mu`` stays explicit. Requires ``fused_kernels`` and no GPU.
         implicit_rtol: Relative residual tolerance of the implicit solve.
         implicit_maxiter: Iteration limit of the implicit solve.
+        screening_method: How to evaluate the induced vector potential when ``include_screening`` is True.
+            ``"direct"`` sums over all site and edge pairs, which costs time proportional to their product.
+            ``"fft"`` uses a precorrected FFT: it spreads the currents onto a uniform grid, convolves them with
+            ``1 / r`` by FFT, and replaces the grid's value with the exact sum for nearby site and edge pairs.
+            Its cost grows as ``N log N`` in the mesh size, after a one-time setup on the CPU. With ``gpu=True`` it
+            runs on the GPU.
+        screening_fft_spacing: Grid spacing of the ``"fft"`` method, relative to the mean site spacing
+            ``sqrt(mean(mesh.areas))``. A smaller spacing stores fewer near-field pairs but uses a larger grid.
+        screening_fft_order: Nodes per dimension of the ``"fft"`` interpolation stencil. A higher order is
+            more accurate.
+        screening_fft_radius: Near-field radius of the ``"fft"`` method in grid cells, at least
+            ``screening_fft_order``. A larger radius is more accurate and stores more near-field pairs.
     """
 
     solve_time: float
@@ -106,6 +118,10 @@ class SolverOptions:
     implicit_laplacian: bool = False
     implicit_rtol: float = 1e-10
     implicit_maxiter: int = 1000
+    screening_method: str = "direct"
+    screening_fft_spacing: float = 0.35
+    screening_fft_order: int = 8
+    screening_fft_radius: int = 10
 
     def validate(self) -> None:
         if self.dt_init > self.dt_max:
@@ -152,6 +168,25 @@ class SolverOptions:
         if self.implicit_maxiter < 1:
             raise SolverOptionsError(
                 f"implicit_maxiter must be >= 1 (got {self.implicit_maxiter})."
+            )
+
+        if self.screening_method not in ("direct", "fft"):
+            raise SolverOptionsError(
+                "screening_method must be 'direct' or 'fft'"
+                f" (got {self.screening_method!r})."
+            )
+        if self.screening_fft_spacing <= 0:
+            raise SolverOptionsError(
+                f"screening_fft_spacing must be > 0 (got {self.screening_fft_spacing})."
+            )
+        if self.screening_fft_order < 2:
+            raise SolverOptionsError(
+                f"screening_fft_order must be >= 2 (got {self.screening_fft_order})."
+            )
+        if self.screening_fft_radius < self.screening_fft_order:
+            raise SolverOptionsError(
+                "screening_fft_radius must be >= screening_fft_order"
+                f" (got {self.screening_fft_radius} < {self.screening_fft_order})."
             )
 
         if self.gpu:
