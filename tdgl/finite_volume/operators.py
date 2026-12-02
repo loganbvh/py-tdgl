@@ -17,6 +17,11 @@ try:
 except ImportError:
     pypardiso = None
 
+try:
+    import nvmath.sparse.advanced  # type: ignore
+except ImportError:
+    nvmath = None
+
 from ..solver.options import SolverOptionsError, SparseSolver
 from .mesh import Mesh
 
@@ -298,7 +303,7 @@ def build_symmetric_mu_solve(
     The ``mu`` Laplacian is ``D^-1 K`` with ``D`` the site areas and ``K`` the weighted graph Laplacian, so
     ``(D^-1 K) mu = r`` is ``(-K) mu = -D r`` with ``-K`` symmetric positive semidefinite. Its constant null space is
     removed by pinning ``mu = 0`` at one site, which leaves a positive definite system: an LDL^T-like SuperLU in
-    symmetric mode, or a PARDISO Cholesky (mtype 2).
+    symmetric mode, a PARDISO Cholesky (mtype 2), or a cuDSS Cholesky on the GPU.
     """
     edges = mesh.edge_mesh.edges
     n = len(mesh.sites)
@@ -315,6 +320,8 @@ def build_symmetric_mu_solve(
     S = sp.csc_matrix((vals, (rows, cols)), shape=(n, n))
     areas = mesh.areas
 
+    if sparse_solver is SparseSolver.CUDSS:
+        return build_cudss_mu_solve(S, areas, pin)
     if sparse_solver is SparseSolver.PARDISO_SYM:
         inner = PardisoSolve(sp.triu(S, format="csr"), mtype=2)
     else:
@@ -330,6 +337,36 @@ def build_symmetric_mu_solve(
         b = -areas * rhs
         b[pin] = 0.0
         return inner(b)
+
+    return solve
+
+
+def build_cudss_mu_solve(S: sp.spmatrix, areas: np.ndarray, pin: int) -> Callable:
+    """GPU solve of the pinned system ``S``, factored once with cuDSS. Takes and returns CuPy arrays."""
+    if cupy is None or nvmath is None:
+        raise SolverOptionsError(
+            "SparseSolver.CUDSS requires the CuPy and nvmath-python Python packages,"
+            " which are not installed. Install nvmath-python with"
+            " 'pip install nvmath-python[cu13]' or '[cu12]' to match your CuPy."
+        )
+    adv = nvmath.sparse.advanced
+    b = cupy.zeros(S.shape[0], dtype=float)
+    solver = adv.DirectSolver(
+        csr_matrix(sp.csr_matrix(S)),
+        b,
+        options=adv.DirectSolverOptions(
+            sparse_system_type=adv.DirectSolverMatrixType.SPD
+        ),
+    )
+    solver.plan()
+    solver.factorize()
+    areas = cupy.asarray(areas)
+
+    def solve(rhs):
+        # The solver reads b in place and returns its own output buffer.
+        b[...] = -areas * rhs
+        b[pin] = 0.0
+        return solver.solve().copy()
 
     return solve
 
@@ -420,7 +457,11 @@ class MeshOperators:
             self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
             self.mu_laplacian_lu = None
             self.mu_solve = PardisoSolve(sp.csr_matrix(self.mu_laplacian), mtype=11)
-        elif self.sparse_solver in (SparseSolver.SUPERLU_SYM, SparseSolver.PARDISO_SYM):
+        elif self.sparse_solver in (
+            SparseSolver.SUPERLU_SYM,
+            SparseSolver.PARDISO_SYM,
+            SparseSolver.CUDSS,
+        ):
             self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
             self.mu_laplacian_lu = None
             self.mu_solve = build_symmetric_mu_solve(
