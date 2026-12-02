@@ -124,6 +124,15 @@ EXTRAS_REQUIRE = {
     "pardiso": [
         "pypardiso",
     ],
+    # GPU scalar potential solve, sparse_solver="cudss", matching the CUDA major of CuPy
+    "cudss-cu12": [
+        "cupy-cuda12x; python_version >= '3.10'",
+        "nvmath-python[cu12]; python_version >= '3.10'",
+    ],
+    "cudss-cu13": [
+        "cupy-cuda13x; python_version >= '3.10'",
+        "nvmath-python[cu13]; python_version >= '3.10'",
+    ],
 }
 
 CLASSIFIERS = [

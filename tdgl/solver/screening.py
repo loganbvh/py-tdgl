@@ -4,6 +4,7 @@ import numpy as np
 try:
     import cupy  # type: ignore
     import cupyx  # type: ignore
+    import cupyx.jit  # type: ignore # CuPy 14 no longer imports it with cupyx
 except ImportError:
     cupy = None
     cupyx = None

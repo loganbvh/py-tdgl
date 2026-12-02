@@ -1,3 +1,4 @@
+import importlib.util
 from dataclasses import dataclass
 from enum import Enum
 from typing import Union
@@ -16,6 +17,7 @@ class SparseSolver(Enum):
     CUPY: str = "cupy"
     SUPERLU_SYM: str = "superlu_sym"
     PARDISO_SYM: str = "pardiso_sym"
+    CUDSS: str = "cudss"
 
 
 @dataclass
@@ -42,15 +44,18 @@ class SolverOptions:
             to disk.
         gpu: Use the GPU via CuPy. This option requires a GPU and the
             CuPy Python package, which can be installed via pip.
-        sparse_solver: One of ``"superlu"``, ``"umfpack"``, ``"pardiso"``, ``"cupy"``, ``"superlu_sym"``, or
-            ``"pardiso_sym"``. The ``_sym`` solvers factor the symmetric (area-weighted) form of the scalar-potential
+        sparse_solver: One of ``"superlu"``, ``"umfpack"``, ``"pardiso"``, ``"cupy"``, ``"superlu_sym"``,
+            ``"pardiso_sym"``, or ``"cudss"``. The ``_sym`` solvers factor the symmetric (area-weighted) form of the scalar-potential
             Laplacian with one site pinned to remove its constant null space, so ``mu`` differs from the other
             solvers by a constant, which only rotates the global phase of ``psi``.
             ``"umfpack"`` requires suitesparse, which can be installed via conda,
             and scikit-umfpack, which can be installed via pip. ``"pardiso"``
             requires an Intel CPU and the pypardiso package, which can be
             installed via pip or conda. ``"cupy"`` requires a GPU and the
-            CuPy Python package, which can be installed via pip.
+            CuPy Python package, which can be installed via pip. ``"cudss"`` solves the same pinned symmetric
+            system as ``"superlu_sym"`` on the GPU with NVIDIA cuDSS, factored once, so ``mu`` stays on the GPU.
+            It requires ``gpu=True`` and nvmath-python with cuDSS, installed with ``pip install tdgl[cudss-cu13]``
+            or ``tdgl[cudss-cu12]`` to match the CUDA version of CuPy.
         field_units: The units for magnetic fields.
         current_units: The units for currents.
         pause_on_interrupt: Pause the simulation in the event of a ``KeyboardInterrupt``.
@@ -67,7 +72,7 @@ class SolverOptions:
         screening_step_size: Step size :math:`\\alpha` for Polyak's method.
         screening_step_drag: Drag parameter :math:`\\beta` for Polyak's method.
         fused_kernels: Use the fused numba kernels for the CPU time step instead of NumPy and SciPy products.
-            Ignored with ``gpu=True``.
+            With ``gpu=True``, use fused CuPy kernels for the psi update and the supercurrent instead.
         implicit_laplacian: Treat the covariant Laplacian in the psi update implicitly (linearly implicit Euler,
             solved by Jacobi-preconditioned BiCGSTAB), which removes the explicit stability limit on ``dt``. The
             scheme stays first order and has the same static states (``mu psi = 0`` everywhere), so with a large
@@ -195,4 +200,15 @@ class SolverOptions:
                 raise SolverOptionsError(
                     "SparseSolver.CUPY requires SolverOptions.gpu = True,"
                     " and therefore requires a GPU and the CuPy Python package."
+                )
+        if self.sparse_solver is SparseSolver.CUDSS:
+            if not self.gpu:
+                raise SolverOptionsError(
+                    "SparseSolver.CUDSS requires SolverOptions.gpu = True."
+                )
+            if importlib.util.find_spec("nvmath") is None:
+                raise SolverOptionsError(
+                    "SparseSolver.CUDSS requires the nvmath-python package and cuDSS."
+                    " Install them with 'pip install tdgl[cudss-cu13]' for CUDA 13"
+                    " or 'pip install tdgl[cudss-cu12]' for CUDA 12."
                 )

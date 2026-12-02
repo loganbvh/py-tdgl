@@ -114,6 +114,19 @@ means that essentially all portions of the simulation *except* the sparse linear
 ``cupy`` by setting ``tdgl.SolverOptions.sparse_solver = "cupy"``, however emperically it seems that this is slower than
 performing the sparse linear solve on the CPU.
 
+On NVIDIA GPUs, ``tdgl.SolverOptions.sparse_solver = "cudss"`` solves for :math:`\mu` on the GPU with
+`cuDSS <https://developer.nvidia.com/cudss>`_ through `nvmath-python <https://docs.nvidia.com/cuda/nvmath-python/>`_.
+It factors the same pinned symmetric system as ``"superlu_sym"`` once, so each time step runs only the solve phase and
+:math:`\mu` never leaves the GPU. Results match ``"superlu_sym"`` to round-off. It requires ``gpu=True`` and Python 3.10
+or newer. Install it with the extra that matches the CUDA major version of your CuPy install:
+
+.. code-block:: bash
+
+  pip install tdgl[cudss-cu13]  # CUDA 13, compute capability 7.5 or newer
+  pip install tdgl[cudss-cu12]  # CUDA 12, needed for older GPUs such as the V100
+
+CUDA 13 no longer supports GPUs below compute capability 7.5, so Volta GPUs such as the V100 need the CUDA 12 stack.
+
 .. important::
 
   Using ``cupy`` with an NVIDIA GPU requires the `NVIDIA CUDA Toolkit <https://developer.nvidia.com/cuda-toolkit>`_. You can check whether the CUDA toolkit is

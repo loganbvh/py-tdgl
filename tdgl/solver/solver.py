@@ -25,7 +25,7 @@ from ..finite_volume.operators import MeshOperators
 from ..parameter import Parameter
 from ..solution.solution import Solution
 from ..sources.constant import ConstantField
-from . import kernels
+from . import cupy_kernels, kernels
 from .options import SolverOptions, SolverOptionsError, SparseSolver
 from .runner import DataHandler, Runner, RunningState
 from .screening import get_A_induced_cupy, get_A_induced_numba
@@ -300,6 +300,12 @@ class TDGLSolver:
 
         self.fused = bool(options.fused_kernels) and not self.use_cupy
         self.implicit = bool(options.implicit_laplacian) and self.fused
+        self.gpu_fused = bool(options.fused_kernels) and self.use_cupy
+        # max |d|psi|^2| of the last accepted fused GPU step, read back with its retry flag
+        self._gpu_d_psi_sq: Optional[float] = None
+        self._gpu_edges0 = None
+        if self.gpu_fused:
+            self._gpu_edges0 = cupy.asarray(mesh.edge_mesh.edges[:, 0])
         self.fixed_mask = np.zeros(len(mesh.sites), dtype=np.bool_)
         if terminal_psi is not None:
             self.fixed_mask[normal_boundary_index] = True
@@ -490,6 +496,8 @@ class TDGLSolver:
         options = self.options
         if self.fused:
             return self._fused_euler_step(step, psi, abs_sq_psi, mu, epsilon, dt)
+        if self.gpu_fused:
+            return self._gpu_fused_euler_step(step, psi, abs_sq_psi, mu, epsilon, dt)
         kwargs = dict(
             psi=psi,
             abs_sq_psi=abs_sq_psi,
@@ -598,6 +606,61 @@ class TDGLSolver:
             ok = attempt(dt)
         return new_psi, new_sq, dt
 
+    def _gpu_fused_euler_step(
+        self,
+        step: int,
+        psi: np.ndarray,
+        abs_sq_psi: np.ndarray,
+        mu: np.ndarray,
+        epsilon: np.ndarray,
+        dt: float,
+    ) -> Tuple[np.ndarray, np.ndarray, float]:
+        """:meth:`adaptive_euler_step` on the GPU through :func:`cupy_kernels.psi_step`.
+
+        Each attempt reads back one number, the largest change in :math:`|\\psi|^2`, which is infinite when the
+        update failed. The unfused path reads back two. This read cannot be deferred, since the
+        runner needs ``dt`` on the host every step to advance the time and to decide when to stop.
+        """
+        options = self.options
+        lap = self.operators.psi_laplacian @ psi
+        epsilon = cupy.broadcast_to(cupy.asarray(epsilon, dtype=float), psi.shape)
+        new_psi = cupy.empty_like(psi)
+        new_sq = cupy.empty(psi.shape, dtype=float)
+        d_sq = cupy.empty(psi.shape, dtype=float)
+        kernel = cupy_kernels.psi_step()
+
+        def attempt(dt):
+            kernel(
+                psi,
+                abs_sq_psi,
+                mu,
+                epsilon,
+                lap,
+                float(self.gamma),
+                float(self.u),
+                float(dt),
+                new_psi,
+                new_sq,
+                d_sq,
+            )
+            d_max = float(d_sq.max())
+            return d_max if math.isfinite(d_max) else None
+
+        d_max = attempt(dt)
+        for retries in itertools.count():
+            if d_max is not None:
+                break
+            if not options.adaptive or retries > options.max_solve_retries:
+                raise RuntimeError(
+                    f"Solver failed to converge in {options.max_solve_retries}"
+                    f" retries at step {step} with dt = {dt:.2e}."
+                    f" Try using a smaller dt_init."
+                )
+            dt = dt * options.adaptive_time_step_multiplier
+            d_max = attempt(dt)
+        self._gpu_d_psi_sq = d_max
+        return new_psi, new_sq, dt
+
     def solve_for_observables(
         self, psi: np.ndarray, dA_dt: Union[float, np.ndarray]
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -613,7 +676,10 @@ class TDGLSolver:
         """
         use_cupy = self.use_cupy
         options = self.options
-        use_cupy_solver = options.sparse_solver is SparseSolver.CUPY
+        use_cupy_solver = options.sparse_solver in (
+            SparseSolver.CUPY,
+            SparseSolver.CUDSS,
+        )
         operators = self.operators
         # Compute the supercurrent, scalar potential, and normal current
         if self.fused:
@@ -626,6 +692,10 @@ class TDGLSolver:
                 grad.indices,
                 grad.data,
                 supercurrent,
+            )
+        elif self.gpu_fused:
+            supercurrent = cupy_kernels.supercurrent()(
+                psi, self._gpu_edges0, operators.psi_gradient @ psi
             )
         else:
             supercurrent = operators.get_supercurrent(psi)
@@ -821,7 +891,11 @@ class TDGLSolver:
         if options.adaptive:
             # Compute the max abs change in |psi|^2, averaged over the adaptive window,
             # and use it to select a new time step.
-            self.d_psi_sq_vals.append(float(xp.absolute(abs_sq_psi - old_sq_psi).max()))
+            if self.gpu_fused:
+                d_psi_sq = self._gpu_d_psi_sq
+            else:
+                d_psi_sq = float(xp.absolute(abs_sq_psi - old_sq_psi).max())
+            self.d_psi_sq_vals.append(d_psi_sq)
             window = options.adaptive_window
             if step > window:
                 new_dt = options.dt_init / max(
