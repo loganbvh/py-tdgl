@@ -85,6 +85,9 @@ class Solution:
         total_seconds: float,
         _solve_step: int = -1,
     ):
+        # Build the triangulation on the source device, so that all solutions
+        # computed on it share one triangulation and trifinder.
+        _ = device.triangulation
         self.device = device.copy()
         self.device.mesh = device.mesh
         self.options = options
@@ -440,8 +443,9 @@ class Solution:
         positions = np.atleast_2d(positions)
         J = J.to(units).magnitude
         tri = self.device.triangulation
-        Jx_interp = interp_type(tri, J[:, 0])
-        Jy_interp = interp_type(tri, J[:, 1])
+        finder = self.device.trifinder
+        Jx_interp = interp_type(tri, J[:, 0], trifinder=finder)
+        Jy_interp = interp_type(tri, J[:, 1], trifinder=finder)
         Jx = Jx_interp(positions[:, 0], positions[:, 1]).data
         Jy = Jy_interp(positions[:, 0], positions[:, 1]).data
         J = np.array([Jx, Jy]).T
@@ -478,8 +482,9 @@ class Solution:
         positions = np.atleast_2d(positions)
         tri = self.device.triangulation
         psi = self.tdgl_data.psi
-        psi_interp_real = interp_type(tri, psi.real)
-        psi_interp_imag = interp_type(tri, psi.imag)
+        finder = self.device.trifinder
+        psi_interp_real = interp_type(tri, psi.real, trifinder=finder)
+        psi_interp_imag = interp_type(tri, psi.imag, trifinder=finder)
         psi_real = psi_interp_real(positions[:, 0], positions[:, 1]).data
         psi_imag = psi_interp_imag(positions[:, 0], positions[:, 1]).data
         return psi_real + 1j * psi_imag

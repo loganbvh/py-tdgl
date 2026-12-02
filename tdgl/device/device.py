@@ -13,12 +13,13 @@ import pint
 from IPython.display import HTML
 from matplotlib.patches import PathPatch
 from matplotlib.path import Path
-from matplotlib.tri import Triangulation
+from matplotlib.tri import Triangulation, TriFinder
 from shapely import affinity
 from shapely.geometry import Point
 
 from ..em import ureg
 from ..finite_volume.mesh import Mesh
+from ..finite_volume.trifinder import get_trifinder
 from ..finite_volume.util import get_oriented_boundary
 from .layer import Layer
 from .meshing import generate_mesh
@@ -112,6 +113,8 @@ class Device:
 
         self.mesh: Optional[Mesh] = None
         self._triangulation: Optional[Triangulation] = None
+        # The (mesh, coherence_length) that self._triangulation was built for.
+        self._triangulation_key: Optional[Tuple[Mesh, float]] = None
 
     @property
     def length_units(self) -> str:
@@ -212,12 +215,31 @@ class Device:
         """Matplotlib triangulation of the mesh."""
         if self.mesh is None:
             return None
-        if self._triangulation is None:
-            xi = self.layer.coherence_length
+        xi = self.layer.coherence_length
+        key = self._triangulation_key
+        if (
+            self._triangulation is None
+            or key is None
+            or key[0] is not self.mesh
+            or key[1] != xi
+        ):
             sites = xi * self.mesh.sites
             triangles = self.mesh.elements
             self._triangulation = Triangulation(sites[:, 0], sites[:, 1], triangles)
+            self._triangulation_key = (self.mesh, xi)
         return self._triangulation
+
+    @property
+    def trifinder(self) -> Optional[TriFinder]:
+        """Point locator for :attr:`Device.triangulation`.
+
+        It returns the same triangles as matplotlib's default trifinder
+        and is shared by every device that shares the triangulation.
+        """
+        tri = self.triangulation
+        if tri is None:
+            return None
+        return get_trifinder(tri)
 
     def terminal_info(self) -> Tuple[TerminalInfo, ...]:
         """Returns a tuple of ``TerminalInfo`` objects,
@@ -365,6 +387,14 @@ class Device:
             return np.where(mask)[0]
         return mask
 
+    def __getstate__(self) -> Dict[str, Any]:
+        state = self.__dict__.copy()
+        # A matplotlib triangulation with a trifinder cannot be pickled.
+        # It is rebuilt from the mesh on demand.
+        state["_triangulation"] = None
+        state["_triangulation_key"] = None
+        return state
+
     def copy(self, with_mesh: bool = True) -> "Device":
         """Copy this Device to create a new one.
 
@@ -392,6 +422,10 @@ class Device:
         )
         if with_mesh and self.mesh is not None:
             device.mesh = self.mesh
+            # Sharing the triangulation also shares the trifinder that
+            # matplotlib builds on it lazily, which is slow for large meshes.
+            device._triangulation = self._triangulation
+            device._triangulation_key = self._triangulation_key
         return device
 
     def _warn_if_mesh_exist(self, method: str) -> None:
