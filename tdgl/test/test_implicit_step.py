@@ -61,3 +61,84 @@ def test_implicit_requires_fused_cpu():
     )
     with pytest.raises(tdgl.solver.options.SolverOptionsError):
         options.validate()
+
+
+def _implicit_system(strip_device, seed=0):
+    from tdgl.finite_volume.operators import build_laplacian
+
+    rng = np.random.default_rng(seed)
+    mesh = strip_device.mesh
+    n = len(mesh.sites)
+    A = np.zeros((len(mesh.edge_mesh.edges), 2))
+    A[:, 0] = 0.3 * mesh.edge_mesh.centers[:, 1]
+    lap, _ = build_laplacian(mesh, link_exponents=A)
+    lap = lap.tocsr()
+    lap.sort_indices()
+    fixed = np.zeros(n, dtype=bool)
+    fixed[rng.choice(n, 20, replace=False)] = True
+    s = np.sqrt(1 + rng.random(n))
+    rhs = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+    x0 = rhs + 0.1 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    # As in the solver: the guess holds the Dirichlet values on fixed rows.
+    x0[fixed] = rhs[fixed]
+    return lap, fixed, s, rhs, x0
+
+
+def _relax(device, **opts):
+    options = tdgl.SolverOptions(
+        solve_time=60,
+        save_every=10**6,
+        implicit_laplacian=True,
+        dt_init=1e-4,
+        dt_max=1.0,
+        implicit_rtol=1e-8,
+        **opts,
+    )
+    return tdgl.solve(device, options, terminal_currents=dict(source=0.2, drain=-0.2))
+
+
+@pytest.mark.parametrize("a", [0.01, 1.0])
+def test_implicit_cg_solves_the_system(strip_device, a):
+    import scipy.sparse as sp
+
+    from tdgl.solver import kernels
+
+    lap, fixed, s, rhs, x0 = _implicit_system(strip_device)
+    rtol = 1e-10
+    scale = np.where(fixed, 0.0, a * s)
+    A = (sp.eye(len(rhs), format="csr") - sp.diags_array(scale) @ lap).tocsc()
+    exact = sp.linalg.spsolve(A, rhs)
+    args = (a, s, strip_device.mesh.areas, fixed, lap.indptr, lap.indices, lap.data)
+    x, its, res = kernels.implicit_laplacian_cg(rhs, x0, *args, rtol, 1000)
+    assert 0 < its < 1000 and res <= rtol
+    assert np.linalg.norm(rhs - A @ x) <= 1.01 * rtol * np.linalg.norm(rhs)
+    assert np.allclose(x, exact, rtol=0, atol=1e-8)
+    assert np.array_equal(x[fixed], rhs[fixed])
+    # Without the area weights the system is not Hermitian in the inner product, and CG must not report success.
+    bad = np.linspace(1, 50, len(rhs))
+    x, its, res = kernels.implicit_laplacian_cg(
+        rhs, x0, a, s, bad, fixed, lap.indptr, lap.indices, lap.data, rtol, 50
+    )
+    assert its < 0 or res > rtol or np.allclose(x, exact, rtol=0, atol=1e-8)
+
+
+def test_implicit_cg_same_relaxation(strip_device):
+    ref = _relax(strip_device)
+    new = _relax(strip_device, implicit_solver="cg")
+    assert len(new.dynamics.dt) == len(ref.dynamics.dt)
+    psi2_ref = np.abs(ref.tdgl_data.psi) ** 2
+    assert np.allclose(np.abs(new.tdgl_data.psi) ** 2, psi2_ref, rtol=0, atol=1e-6)
+    assert np.isclose(
+        new.dynamics.phase_difference(0, 1)[-1],
+        ref.dynamics.phase_difference(0, 1)[-1],
+        rtol=0,
+        atol=2e-6,
+    )
+
+
+def test_implicit_solver_option():
+    options = tdgl.SolverOptions(
+        solve_time=1, implicit_laplacian=True, implicit_solver="gmres"
+    )
+    with pytest.raises(tdgl.solver.options.SolverOptionsError):
+        options.validate()

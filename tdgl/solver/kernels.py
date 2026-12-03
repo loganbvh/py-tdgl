@@ -222,6 +222,113 @@ def implicit_laplacian_solve(
 
 
 @numba.njit(fastmath=False, parallel=True, cache=True)
+def implicit_laplacian_cg(
+    rhs, x0, a, s, areas, fixed, indptr, indices, data, rtol, maxiter
+):
+    """Solve the system of :func:`implicit_laplacian_solve` by Jacobi-preconditioned CG.
+
+    With areas ``M``, ``M S^-1 (I - a S L) = M S^-1 - a M L`` is Hermitian, so CG applies in the inner product
+    weighted by ``M S^-1``. It needs one matrix-vector product per iteration against two for BiCGSTAB, and with
+    ``q = A z + beta q`` in place of ``A p`` an iteration is two passes over memory. The system is positive definite
+    only if the Laplacian weights are nonnegative, so a non-positive curvature returns -1 and the caller falls back
+    to BiCGSTAB.
+
+    Returns ``(x, iterations, relative residual)``; iterations is -1 on breakdown.
+    """
+    n = rhs.shape[0]
+    x = x0.copy()
+    dinv = np.empty(n)
+    r = np.empty(n, dtype=np.complex128)
+    z = np.empty(n, dtype=np.complex128)
+    p = np.empty(n, dtype=np.complex128)
+    q = np.empty(n, dtype=np.complex128)
+    bn2 = 0.0
+    rr = 0.0
+    rz = 0.0
+    for i in numba.prange(n):
+        if fixed[i]:
+            # Dirichlet rows: x holds the value, so the residual there is zero and stays zero.
+            x[i] = rhs[i]
+            dinv[i] = 1.0
+            r[i] = 0j
+            z[i] = 0j
+            b = rhs[i]
+            bn2 += b.real * b.real + b.imag * b.imag
+            continue
+        d = 1.0 + 0j
+        acc = 0j
+        for k in range(indptr[i], indptr[i + 1]):
+            j = indices[k]
+            if j == i:
+                d = 1.0 - a * s[i] * data[k]
+            acc += data[k] * x[j]
+        di = 1.0 / d.real
+        dinv[i] = di
+        b = rhs[i]
+        ri = b - (x[i] - a * s[i] * acc)
+        r[i] = ri
+        z[i] = di * ri
+        r2 = ri.real * ri.real + ri.imag * ri.imag
+        bn2 += b.real * b.real + b.imag * b.imag
+        rr += r2
+        rz += (areas[i] / s[i]) * di * r2
+    bnorm = np.sqrt(bn2)
+    if bnorm == 0.0:
+        bnorm = 1.0
+    res = np.sqrt(rr) / bnorm
+    if res <= rtol:
+        return x, 0, res
+    rz_old = 1.0
+    for it in range(1, maxiter + 1):
+        if not (rz > 0.0):
+            return x, -1, res
+        first = it == 1
+        beta = 0.0 if first else rz / rz_old
+        # p = z + beta p and q = A p = A z + beta q, with (p, q) in the weighted product
+        pq = 0.0
+        for i in numba.prange(n):
+            if fixed[i]:
+                p[i] = 0j
+                q[i] = 0j
+                continue
+            acc = 0j
+            for k in range(indptr[i], indptr[i + 1]):
+                acc += data[k] * z[indices[k]]
+            zi = z[i]
+            pi = zi
+            qi = zi - a * s[i] * acc
+            if not first:
+                # p and q hold no data yet on the first iteration
+                pi += beta * p[i]
+                qi += beta * q[i]
+            p[i] = pi
+            q[i] = qi
+            pq += (areas[i] / s[i]) * (pi.real * qi.real + pi.imag * qi.imag)
+        if not (pq > 0.0):
+            return x, -1, res
+        alpha = rz / pq
+        rz_old = rz
+        rr = 0.0
+        rz = 0.0
+        for i in numba.prange(n):
+            if fixed[i]:
+                continue
+            x[i] += alpha * p[i]
+            ri = r[i] - alpha * q[i]
+            r[i] = ri
+            di = dinv[i]
+            zi = di * ri
+            z[i] = zi
+            r2 = ri.real * ri.real + ri.imag * ri.imag
+            rr += r2
+            rz += (areas[i] / s[i]) * di * r2
+        res = np.sqrt(rr) / bnorm
+        if res <= rtol:
+            return x, it, res
+    return x, maxiter, res
+
+
+@numba.njit(fastmath=False, parallel=True, cache=True)
 def psi_finish(
     psi,
     abs_sq_psi,
