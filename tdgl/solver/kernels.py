@@ -4,8 +4,41 @@ Each kernel does in one pass what the NumPy path does with several sparse produc
 They parallelize over sites or edges with ``numba.prange``, so the thread count is ``NUMBA_NUM_THREADS``.
 """
 
+import math
+import platform
+
 import numba
 import numpy as np
+from numba.extending import intrinsic
+
+# SciPy's compiled CSR matvec contracts ``sum += a * x`` to a fused multiply-add on arm64 (checked on macOS) and
+# is expected not to on x86-64, which has no FMA in the wheels' baseline. The real-valued products below follow it.
+_FMA = platform.machine().lower() in ("arm64", "aarch64")
+
+
+@intrinsic
+def _fma(typingctx, a, b, c):
+    sig = numba.types.float64(
+        numba.types.float64, numba.types.float64, numba.types.float64
+    )
+
+    def codegen(context, builder, signature, args):
+        return builder.fma(*args)
+
+    return sig, codegen
+
+
+@numba.njit(inline="always")
+def _u(i):
+    # Unsigned indices skip numba's negative-index wraparound, which slows the CSR gathers.
+    return np.uint64(i)
+
+
+@numba.njit(inline="always")
+def _madd(a, b, c):
+    if _FMA:
+        return _fma(a, b, c)
+    return c + a * b
 
 
 @numba.njit(fastmath=False, parallel=True, cache=True)
@@ -22,21 +55,27 @@ def psi_step(
     lap_data: np.ndarray,
     new_psi: np.ndarray,
     new_sq_psi: np.ndarray,
+    d_max_out: np.ndarray,
 ) -> bool:
     """Same update as ``TDGLSolver.solve_for_psi_squared``, with the covariant Laplacian (CSR) fused in.
 
     Returns False where the NumPy path would return None: a negative discriminant or a non-finite value.
+    ``d_max_out[0]`` gets ``max |new_sq_psi - abs_sq_psi|``, the input to the adaptive time step.
     """
     n = psi.shape[0]
     bad = 0
+    d_max = 0.0
+    nans = 0
     g2h = gamma * gamma / 2
     for i in numba.prange(n):
         lap = 0j
-        for k in range(lap_indptr[i], lap_indptr[i + 1]):
-            lap += lap_data[k] * psi[lap_indices[k]]
+        for k in range(_u(lap_indptr[i]), _u(lap_indptr[i + 1])):
+            lap += lap_data[k] * psi[_u(lap_indices[k])]
         p = psi[i]
         s = abs_sq_psi[i]
-        U = np.exp(-1j * mu[i] * dt)
+        # exp(-1j mu dt) without the complex exp: the real part of the exponent is +-0, so this is exact.
+        y = (-1j * mu[i] * dt).imag
+        U = complex(math.cos(y), math.sin(y))
         z = U * g2h * p
         w = z * s + U * (
             p + (dt / u) * np.sqrt(1 + gamma * gamma * s) * ((epsilon[i] - s) * p + lap)
@@ -52,6 +91,12 @@ def psi_step(
         sq = (2 * w2) / (two_c_1 + np.sqrt(disc))
         new_sq_psi[i] = sq
         new_psi[i] = w - z * sq
+        d = abs(sq - s)
+        if d != d:
+            nans += 1
+        else:
+            d_max = max(d_max, d)
+    d_max_out[0] = np.nan if nans else d_max
     return bad == 0
 
 
@@ -228,3 +273,62 @@ def psi_finish(
         new_sq_psi[i] = sq
         new_psi[i] = w - z * sq
     return bad == 0
+
+
+@numba.njit(fastmath=False, parallel=True, cache=True)
+def supercurrent_and_mu_rhs(
+    psi: np.ndarray,
+    edges0: np.ndarray,
+    grad_indptr: np.ndarray,
+    grad_indices: np.ndarray,
+    grad_data: np.ndarray,
+    div_indptr: np.ndarray,
+    div_indices: np.ndarray,
+    div_data: np.ndarray,
+    dA_dt: np.ndarray,
+    boundary_term: np.ndarray,
+    supercurrent_out: np.ndarray,
+    rhs_out: np.ndarray,
+) -> None:
+    """:func:`supercurrent`, then the right-hand side of the ``mu`` Poisson equation.
+
+    ``rhs_out = divergence @ (supercurrent - dA_dt) - boundary_term``, summed in the stored CSR order as SciPy
+    does. An empty ``dA_dt`` stands for a zero scalar.
+    """
+    for e in numba.prange(supercurrent_out.shape[0]):
+        g = 0j
+        for k in range(_u(grad_indptr[e]), _u(grad_indptr[e + 1])):
+            g += grad_data[k] * psi[_u(grad_indices[k])]
+        q = psi[_u(edges0[e])]
+        supercurrent_out[e] = q.real * g.imag - q.imag * g.real
+    has_dA = dA_dt.shape[0] > 0
+    for i in numba.prange(rhs_out.shape[0]):
+        acc = 0.0
+        for k in range(_u(div_indptr[i]), _u(div_indptr[i + 1])):
+            j = _u(div_indices[k])
+            x = supercurrent_out[j]
+            if has_dA:
+                x = x - dA_dt[j]
+            acc = _madd(div_data[k], x, acc)
+        rhs_out[i] = acc - boundary_term[i]
+
+
+@numba.njit(fastmath=False, parallel=True, cache=True)
+def normal_current(
+    mu: np.ndarray,
+    grad_indptr: np.ndarray,
+    grad_indices: np.ndarray,
+    grad_data: np.ndarray,
+    dA_dt: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    """``-(mu_gradient @ mu) - dA_dt`` on every edge; an empty ``dA_dt`` stands for a zero scalar."""
+    has_dA = dA_dt.shape[0] > 0
+    for e in numba.prange(out.shape[0]):
+        acc = 0.0
+        for k in range(_u(grad_indptr[e]), _u(grad_indptr[e + 1])):
+            acc = _madd(grad_data[k], mu[_u(grad_indices[k])], acc)
+        if has_dA:
+            out[e] = -acc - dA_dt[e]
+        else:
+            out[e] = -acc
