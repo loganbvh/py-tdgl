@@ -314,6 +314,8 @@ class TDGLSolver:
         self._old_sq_buffer = None
         self._edges0 = np.ascontiguousarray(mesh.edge_mesh.edges[:, 0])
         self._no_dA_dt = np.empty(0, dtype=float)
+        # (dt, psi_star - psi) of the last accepted implicit step, for the CG initial guess
+        self._implicit_last = None
 
         # Initialize the order parameter and electric potential
         psi_init = np.ones(len(mesh.sites), dtype=np.complex128)
@@ -545,6 +547,8 @@ class TDGLSolver:
         epsilon = self._epsilon_sites
         new_psi = np.empty_like(psi)
         new_sq = np.empty(psi.shape, dtype=float)
+        use_cg = self.implicit and options.implicit_solver == "cg"
+        accepted = {}
 
         def attempt(dt):
             if not self.implicit:
@@ -568,21 +572,48 @@ class TDGLSolver:
             rhs = psi + a * s * (epsilon - abs_sq_psi) * psi
             # Fixed sites are Dirichlet rows in the implicit solve, so hold them at psi.
             rhs[self.fixed_mask] = psi[self.fixed_mask]
-            psi_star, its, res = kernels.implicit_laplacian_solve(
-                rhs,
-                psi,
-                a,
-                s,
-                self.fixed_mask,
-                lap.indptr,
-                lap.indices,
-                lap.data,
-                float(options.implicit_rtol),
-                int(options.implicit_maxiter),
-            )
+            guess = psi
+            rtol = float(options.implicit_rtol)
+            maxiter = int(options.implicit_maxiter)
+            its = -1
+            if use_cg:
+                if self._implicit_last is not None:
+                    # The increment psi_star - psi scales with dt and changes slowly between steps.
+                    last_dt, last_incr = self._implicit_last
+                    guess = psi + (dt / last_dt) * last_incr
+                    guess[self.fixed_mask] = psi[self.fixed_mask]
+                psi_star, its, res = kernels.implicit_laplacian_cg(
+                    rhs,
+                    guess,
+                    a,
+                    s,
+                    self.operators.areas,
+                    self.fixed_mask,
+                    lap.indptr,
+                    lap.indices,
+                    lap.data,
+                    rtol,
+                    maxiter,
+                )
+                if res > rtol:
+                    its = -1
+            if its < 0:
+                psi_star, its, res = kernels.implicit_laplacian_solve(
+                    rhs,
+                    guess,
+                    a,
+                    s,
+                    self.fixed_mask,
+                    lap.indptr,
+                    lap.indices,
+                    lap.data,
+                    rtol,
+                    maxiter,
+                )
             self.implicit_iterations = its
             if its < 0 or res > options.implicit_rtol:
                 return False
+            accepted["step"] = (dt, psi_star)
             return kernels.psi_finish(
                 psi,
                 abs_sq_psi,
@@ -612,6 +643,9 @@ class TDGLSolver:
                 )
             dt = dt * options.adaptive_time_step_multiplier
             ok = attempt(dt)
+        if use_cg:
+            last_dt, psi_star = accepted["step"]
+            self._implicit_last = (last_dt, psi_star - psi)
         return new_psi, new_sq, dt
 
     def solve_for_observables(

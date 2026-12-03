@@ -76,6 +76,11 @@ class SolverOptions:
             unstable, since ``mu`` stays explicit. Requires ``fused_kernels`` and no GPU.
         implicit_rtol: Relative residual tolerance of the implicit solve.
         implicit_maxiter: Iteration limit of the implicit solve.
+        implicit_solver: Krylov method of the implicit solve, ``"bicgstab"`` or ``"cg"``. ``"cg"`` runs CG in the
+            inner product that makes the system Hermitian, at one matrix-vector product per iteration, starting from
+            ``psi`` plus the previous step's increment scaled by the ratio of the time steps. It falls back to
+            BiCGSTAB from the same guess if CG breaks down or misses ``implicit_rtol``. Results change at the level
+            of ``implicit_rtol``.
     """
 
     solve_time: float
@@ -106,6 +111,7 @@ class SolverOptions:
     implicit_laplacian: bool = False
     implicit_rtol: float = 1e-10
     implicit_maxiter: int = 1000
+    implicit_solver: str = "bicgstab"
 
     def validate(self) -> None:
         if self.dt_init > self.dt_max:
@@ -148,6 +154,11 @@ class SolverOptions:
         if self.implicit_rtol <= 0:
             raise SolverOptionsError(
                 f"implicit_rtol must be > 0 (got {self.implicit_rtol})."
+            )
+        if self.implicit_solver not in ("bicgstab", "cg"):
+            raise SolverOptionsError(
+                "implicit_solver must be 'bicgstab' or 'cg'"
+                f" (got {self.implicit_solver!r})."
             )
         if self.implicit_maxiter < 1:
             raise SolverOptionsError(
