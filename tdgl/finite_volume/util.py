@@ -1,5 +1,4 @@
 import logging
-from collections import defaultdict
 from typing import List, Tuple
 
 import numpy as np
@@ -24,7 +23,14 @@ def get_edges(elements: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """
     edges = np.concatenate([elements[:, e] for e in [(0, 1), (1, 2), (2, 0)]])
     edges = np.sort(edges, axis=1)
-    edges, counts = np.unique(edges, return_counts=True, axis=0)
+    if len(edges) == 0:
+        return edges, np.zeros(0, dtype=bool)
+    # A 1D key sorts in the same order as the rows, and np.unique on it is much
+    # faster than np.unique(..., axis=0).
+    n = np.int64(edges.max()) + 1
+    keys = edges[:, 0].astype(np.int64) * n + edges[:, 1]
+    keys, counts = np.unique(keys, return_counts=True)
+    edges = np.stack([keys // n, keys % n], axis=1).astype(edges.dtype, copy=False)
     return edges, counts == 1
 
 
@@ -76,25 +82,31 @@ def get_dual_edge_lengths(
     Returns:
         An array of dual edge lengths.
     """
-    # Create a dict with keys corresponding to the edges and values
-    # corresponding to the triangle indices
-    adj = make_adj_directed_tri_indices(elements, num_sites)
-    edge_to_element = defaultdict(list)
-    for i, j, v in zip(*sp.find(adj)):
-        # The triangle index is the entry in the adjacency matrix minus 1
-        edge_to_element[frozenset((i, j))].append(v - 1)
-    edge_to_element = dict(edge_to_element)
-
-    dual_lengths = np.zeros(len(edge_centers), dtype=float)
-    for i, edge in enumerate(edges):
-        indices = edge_to_element[frozenset(edge)]
-        if len(indices) == 1:  # Boundary edge
-            dual_lengths[i] = np.linalg.norm(dual_sites[indices[0]] - edge_centers[i])
-        else:  # Inner edge
-            dual_lengths[i] = np.linalg.norm(
-                dual_sites[indices[0]] - dual_sites[indices[1]]
-            )
-    return dual_lengths
+    elements = np.asarray(elements)
+    edges = np.asarray(edges)
+    n = np.int64(num_sites)
+    # Match every triangle side to its edge through a 1D key for the
+    # unordered vertex pair.
+    sides = np.concatenate([elements[:, e] for e in [(0, 1), (1, 2), (2, 0)]])
+    side_tri = np.tile(np.arange(len(elements)), 3)
+    side_keys = sides.min(axis=1).astype(np.int64) * n + sides.max(axis=1)
+    edge_keys = edges.min(axis=1).astype(np.int64) * n + edges.max(axis=1)
+    edge_order = np.argsort(edge_keys, kind="stable")
+    pos = np.searchsorted(edge_keys[edge_order], side_keys)
+    pos = np.minimum(pos, len(edges) - 1)
+    if not np.array_equal(edge_keys[edge_order][pos], side_keys):
+        raise ValueError("Every triangle side must be one of the given edges.")
+    side_edge = edge_order[pos]
+    counts = np.bincount(side_edge, minlength=len(edges))
+    if np.any(counts == 0):
+        raise ValueError("Every edge must belong to at least one triangle.")
+    by_edge = side_tri[np.argsort(side_edge, kind="stable")]
+    starts = np.cumsum(counts) - counts
+    first = dual_sites[by_edge[starts]]
+    second = dual_sites[by_edge[np.minimum(starts + 1, len(by_edge) - 1)]]
+    boundary = counts == 1
+    second[boundary] = np.asarray(edge_centers)[boundary]
+    return np.linalg.norm(first - second, axis=1)
 
 
 def generate_voronoi_vertices(
