@@ -29,10 +29,10 @@ Click the badge below to try `pyTDGL` interactively online via [Google Colab](ht
 
 ## Install `pyTDGL`
 
-`pyTDGL` requires `python` `3.9`, `3.10`, `3.11`, `3.12`, `3.13`, or `3.14`. We recommend installing `pyTDGL` in a [`conda` environment](https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html), e.g.
+`pyTDGL` requires `python` `3.10`, `3.11`, `3.12`, `3.13`, `3.14`, or `3.15`. We recommend installing `pyTDGL` in a [`conda` environment](https://conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html), e.g.
 
 ```bash
-conda create --name tdgl python="3.12"
+conda create --name tdgl python="3.14"
 conda activate tdgl
 ```
 
