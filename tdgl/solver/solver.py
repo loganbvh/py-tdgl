@@ -307,6 +307,7 @@ class TDGLSolver:
         if terminal_psi is not None:
             self.fixed_mask[normal_boundary_index] = True
         self.implicit_iterations = 0
+        self._implicit_work = None
         self._epsilon_key = None
         self._epsilon_sites = None
         # max |d|psi|^2| of the last explicit fused step, from psi_step
@@ -568,9 +569,14 @@ class TDGLSolver:
             rhs = psi + a * s * (epsilon - abs_sq_psi) * psi
             # Fixed sites are Dirichlet rows in the implicit solve, so hold them at psi.
             rhs[self.fixed_mask] = psi[self.fixed_mask]
-            psi_star, its, res = kernels.implicit_laplacian_solve(
+            if self._implicit_work is None:
+                self._implicit_work = np.empty(
+                    (kernels.IMPLICIT_WORK_ROWS, len(psi)), dtype=np.complex128
+                )
+            psi_star = psi.copy()
+            its, res = kernels.implicit_laplacian_solve_into(
                 rhs,
-                psi,
+                psi_star,
                 a,
                 s,
                 self.fixed_mask,
@@ -579,6 +585,7 @@ class TDGLSolver:
                 lap.data,
                 float(options.implicit_rtol),
                 int(options.implicit_maxiter),
+                self._implicit_work,
             )
             self.implicit_iterations = its
             if its < 0 or res > options.implicit_rtol:

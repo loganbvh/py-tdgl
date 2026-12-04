@@ -118,37 +118,11 @@ def supercurrent(
         out[e] = q.real * g.imag - q.imag * g.real
 
 
-@numba.njit(fastmath=False, parallel=True, cache=True)
-def _implicit_matvec(x, out, a, s, fixed, indptr, indices, data):
-    # (I - a S L) x on free rows, identity on fixed rows
-    for i in numba.prange(x.shape[0]):
-        if fixed[i]:
-            out[i] = x[i]
-            continue
-        acc = 0j
-        for k in range(indptr[i], indptr[i + 1]):
-            acc += data[k] * x[indices[k]]
-        out[i] = x[i] - a * s[i] * acc
+# Work vectors of implicit_laplacian_solve_into
+IMPLICIT_WORK_ROWS = 8
 
 
-@numba.njit(fastmath=False, parallel=True, cache=True)
-def _cdot(x, y):
-    # sum conj(x) * y
-    acc = 0j
-    for i in numba.prange(x.shape[0]):
-        acc += np.conj(x[i]) * y[i]
-    return acc
-
-
-@numba.njit(fastmath=False, parallel=True, cache=True)
-def _norm2(x):
-    acc = 0.0
-    for i in numba.prange(x.shape[0]):
-        acc += x[i].real * x[i].real + x[i].imag * x[i].imag
-    return acc
-
-
-@numba.njit(fastmath=False, parallel=True, cache=True)
+@numba.njit(fastmath=False, cache=True)
 def implicit_laplacian_solve(
     rhs, x0, a, s, fixed, indptr, indices, data, rtol, maxiter
 ):
@@ -157,68 +131,138 @@ def implicit_laplacian_solve(
     Returns ``(x, iterations, relative residual)``; iterations is -1 on breakdown.
     """
     n = rhs.shape[0]
-    dinv = np.empty(n, dtype=np.complex128)
-    for i in numba.prange(n):
-        d = 1.0 + 0j
-        if not fixed[i]:
-            for k in range(indptr[i], indptr[i + 1]):
-                if indices[k] == i:
-                    d = 1.0 - a * s[i] * data[k]
-        dinv[i] = 1.0 / d
     x = x0.copy()
-    r = np.empty(n, dtype=np.complex128)
-    _implicit_matvec(x, r, a, s, fixed, indptr, indices, data)
+    work = np.empty((IMPLICIT_WORK_ROWS, n), dtype=np.complex128)
+    its, res = implicit_laplacian_solve_into(
+        rhs, x, a, s, fixed, indptr, indices, data, rtol, maxiter, work
+    )
+    return x, its, res
+
+
+@numba.njit(fastmath=False, parallel=True, cache=True)
+def implicit_laplacian_solve_into(
+    rhs, x, a, s, fixed, indptr, indices, data, rtol, maxiter, work
+):
+    """:func:`implicit_laplacian_solve` in place: ``x`` holds the initial guess and receives the solution.
+
+    ``work`` is a complex array of shape ``(IMPLICIT_WORK_ROWS, n)`` that callers can reuse across solves. The
+    vector updates and dot products ride along with the two matrix-vector products of each iteration, so an
+    iteration makes five passes over memory. The sums are prange reductions, so the last bits of the result depend on
+    the thread count. Under numba's TBB threading layer they also change from run to run, which BiCGSTAB amplifies to
+    the level of ``rtol``.
+
+    Returns ``(iterations, relative residual)``; iterations is -1 on breakdown.
+    """
+    n = rhs.shape[0]
+    dinv = work[0]
+    r = work[1]  # also holds the intermediate residual s_k = r - alpha v
+    r0 = work[2]
+    p = work[3]
+    v = work[4]
+    y = work[5]
+    z = work[6]
+    t = work[7]
+    # Initial residual, Jacobi diagonal, norms and rho = (r0, r), with p = r and y = M^-1 p of the first iteration.
+    bn2 = 0.0
+    rr = 0.0
+    rho_new = 0j
     for i in numba.prange(n):
-        r[i] = rhs[i] - r[i]
-    bnorm = np.sqrt(_norm2(rhs))
+        xi = x[i]
+        d = 1.0 + 0j
+        if fixed[i]:
+            ax = xi
+        else:
+            acc = 0j
+            for k in range(indptr[i], indptr[i + 1]):
+                j = indices[k]
+                if j == i:
+                    d = 1.0 - a * s[i] * data[k]
+                acc += data[k] * x[j]
+            ax = xi - a * s[i] * acc
+        di = 1.0 / d
+        dinv[i] = di
+        b = rhs[i]
+        ri = b - ax
+        r[i] = ri
+        r0[i] = ri
+        p[i] = ri
+        y[i] = di * ri
+        bn2 += b.real * b.real + b.imag * b.imag
+        rr += ri.real * ri.real + ri.imag * ri.imag
+        rho_new += np.conj(ri) * ri
+    bnorm = np.sqrt(bn2)
     if bnorm == 0.0:
         bnorm = 1.0
-    res = np.sqrt(_norm2(r)) / bnorm
+    res = np.sqrt(rr) / bnorm
     if res <= rtol:
-        return x, 0, res
-    r0 = r.copy()
+        return 0, res
     rho = alpha = omega = 1.0 + 0j
-    v = np.zeros(n, dtype=np.complex128)
-    p = np.zeros(n, dtype=np.complex128)
-    y = np.empty(n, dtype=np.complex128)
-    z = np.empty(n, dtype=np.complex128)
-    t = np.empty(n, dtype=np.complex128)
-    sv = np.empty(n, dtype=np.complex128)
     for it in range(1, maxiter + 1):
-        rho_new = _cdot(r0, r)
         if rho_new == 0:
-            return x, -1, res
-        beta = (rho_new / rho) * (alpha / omega)
+            return -1, res
+        if it > 1:
+            beta = (rho_new / rho) * (alpha / omega)
+            for i in numba.prange(n):
+                pi = r[i] + beta * (p[i] - omega * v[i])
+                p[i] = pi
+                y[i] = dinv[i] * pi
         rho = rho_new
+        # v = A y and (r0, v)
+        den = 0j
         for i in numba.prange(n):
-            p[i] = r[i] + beta * (p[i] - omega * v[i])
-            y[i] = dinv[i] * p[i]
-        _implicit_matvec(y, v, a, s, fixed, indptr, indices, data)
-        den = _cdot(r0, v)
+            if fixed[i]:
+                vi = y[i]
+            else:
+                acc = 0j
+                for k in range(indptr[i], indptr[i + 1]):
+                    acc += data[k] * y[indices[k]]
+                vi = y[i] - a * s[i] * acc
+            v[i] = vi
+            den += np.conj(r0[i]) * vi
         if den == 0:
-            return x, -1, res
+            return -1, res
         alpha = rho / den
+        ss = 0.0
         for i in numba.prange(n):
-            sv[i] = r[i] - alpha * v[i]
-        if np.sqrt(_norm2(sv)) / bnorm <= rtol:
+            si = r[i] - alpha * v[i]
+            r[i] = si
+            z[i] = dinv[i] * si
+            ss += si.real * si.real + si.imag * si.imag
+        if np.sqrt(ss) / bnorm <= rtol:
             for i in numba.prange(n):
                 x[i] += alpha * y[i]
-            return x, it, np.sqrt(_norm2(sv)) / bnorm
+            return it, np.sqrt(ss) / bnorm
+        # t = A z, (t, t) and (t, s_k)
+        tt = 0j
+        ts = 0j
         for i in numba.prange(n):
-            z[i] = dinv[i] * sv[i]
-        _implicit_matvec(z, t, a, s, fixed, indptr, indices, data)
+            if fixed[i]:
+                ti = z[i]
+            else:
+                acc = 0j
+                for k in range(indptr[i], indptr[i + 1]):
+                    acc += data[k] * z[indices[k]]
+                ti = z[i] - a * s[i] * acc
+            t[i] = ti
+            ct = np.conj(ti)
+            tt += ct * ti
+            ts += ct * r[i]
         # Jacobi-preconditioned BiCGSTAB: omega from the plain residual norms
-        tt = _cdot(t, t)
         if tt == 0:
-            return x, -1, res
-        omega = _cdot(t, sv) / tt
+            return -1, res
+        omega = ts / tt
+        rr = 0.0
+        rho_new = 0j
         for i in numba.prange(n):
             x[i] += alpha * y[i] + omega * z[i]
-            r[i] = sv[i] - omega * t[i]
-        res = np.sqrt(_norm2(r)) / bnorm
+            ri = r[i] - omega * t[i]
+            r[i] = ri
+            rr += ri.real * ri.real + ri.imag * ri.imag
+            rho_new += np.conj(r0[i]) * ri
+        res = np.sqrt(rr) / bnorm
         if res <= rtol:
-            return x, it, res
-    return x, maxiter, res
+            return it, res
+    return maxiter, res
 
 
 @numba.njit(fastmath=False, parallel=True, cache=True)
