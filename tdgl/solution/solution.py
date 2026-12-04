@@ -85,6 +85,9 @@ class Solution:
         total_seconds: float,
         _solve_step: int = -1,
     ):
+        # Build the triangulation on the source device, so that all solutions
+        # computed on it share one triangulation and trifinder.
+        _ = device.triangulation
         self.device = device.copy()
         self.device.mesh = device.mesh
         self.options = options
