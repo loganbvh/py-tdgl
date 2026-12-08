@@ -107,6 +107,8 @@ GPU acceleration
 For users with an NVIDIA or AMD GPU, ``tdgl`` can be accelerated using the `CuPy <https://cupy.dev/>`_ library.
 First install the appropriate version of ``cupy`` for your GPU hardware and driver version
 (see installation instructions `here <https://docs.cupy.dev/en/stable/install.html>`_).
+``cupy`` 14 or newer is required. Older versions can write the link variables to the wrong positions of the sparse
+matrices on meshes with more than about 16 million nonzeros.
 Then set the ``gpu`` attribute of :class:`tdgl.SolverOptions` to ``True``. Setting ``tdgl.SolverOptions.gpu = True``
 means that essentially all portions of the simulation *except* the sparse linear solve used to compute the scalar electric potential
 :math:`\mu(\mathbf{r}, t)` will be performed on the GPU. The sparse linear solve will be performed on the CPU using the solver specified by
