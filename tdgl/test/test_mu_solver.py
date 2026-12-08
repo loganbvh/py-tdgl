@@ -2,6 +2,9 @@ import numpy as np
 import pytest
 
 import tdgl
+from tdgl.finite_volume import operators as fv_operators
+from tdgl.finite_volume.operators import MeshOperators
+from tdgl.solver.options import SolverOptionsError, SparseSolver
 
 
 def _run(device, field, terminal_psi, **opts):
@@ -43,6 +46,37 @@ def test_symmetric_mu_solve_matches_superlu(transport_device, terminal_psi):
     assert np.allclose(np.abs(new.tdgl_data.psi), np.abs(ref.tdgl_data.psi), atol=1e-9)
     assert np.allclose(psi_new, psi_ref, atol=1e-9)
     assert np.allclose(mu_new, mu_ref, atol=1e-9)
+    assert np.allclose(
+        np.unwrap(new.dynamics.phase_difference(0, 1)),
+        np.unwrap(ref.dynamics.phase_difference(0, 1)),
+        atol=1e-12,
+    )
+
+
+def test_cudss_requires_gpu():
+    options = tdgl.SolverOptions(solve_time=1, sparse_solver="cudss")
+    with pytest.raises(SolverOptionsError, match="requires SolverOptions.gpu"):
+        options.validate()
+
+
+def test_cudss_requires_nvmath(monkeypatch, transport_device):
+    monkeypatch.setattr(fv_operators, "nvmath", None)
+    operators = MeshOperators(transport_device.mesh, SparseSolver.CUDSS)
+    with pytest.raises(SolverOptionsError, match="nvmath-python"):
+        operators.build_operators()
+
+
+@pytest.mark.skipif(
+    fv_operators.cupy is None or fv_operators.nvmath is None,
+    reason="needs CuPy and nvmath-python with cuDSS",
+)
+def test_cudss_matches_superlu_sym(transport_device):
+    # Both solvers pin mu = 0 at the same site, so mu agrees without a gauge shift.
+    ref = _run(transport_device, 1, 0, sparse_solver="superlu_sym")
+    new = _run(transport_device, 1, 0, sparse_solver="cudss", gpu=True)
+    assert len(new.dynamics.dt) == len(ref.dynamics.dt)
+    assert np.allclose(new.tdgl_data.psi, ref.tdgl_data.psi, atol=1e-9)
+    assert np.allclose(new.tdgl_data.mu, ref.tdgl_data.mu, atol=1e-9)
     assert np.allclose(
         np.unwrap(new.dynamics.phase_difference(0, 1)),
         np.unwrap(ref.dynamics.phase_difference(0, 1)),
