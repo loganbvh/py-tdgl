@@ -4,6 +4,7 @@ import logging
 import math
 import numbers
 import os
+import time
 from datetime import datetime
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
@@ -28,7 +29,11 @@ from ..sources.constant import ConstantField
 from . import kernels
 from .options import SolverOptions, SolverOptionsError, SparseSolver
 from .runner import DataHandler, Runner, RunningState
-from .screening import get_A_induced_cupy, get_A_induced_numba
+from .screening import (
+    FFTInducedVectorPotential,
+    get_A_induced_cupy,
+    get_A_induced_numba,
+)
 
 logger = logging.getLogger("solver")
 
@@ -338,10 +343,31 @@ class TDGLSolver:
 
         self.new_A_induced = None
         self.areas = None
+        self._fft = None
         if options.include_screening:
             A_scale = (ureg("mu_0") / (4 * np.pi) * K0 / A0).to(1 / length_units)
             self.new_A_induced = np.empty((self.num_edges, 2), dtype=float)
             self.areas = A_scale.magnitude * mesh.areas * xi**2
+            if options.screening_method == "fft":
+                t0 = time.perf_counter()
+                self._fft = FFTInducedVectorPotential(
+                    self.sites,
+                    self.edge_centers,
+                    spacing=options.screening_fft_spacing
+                    * xi
+                    * np.sqrt(np.mean(mesh.areas)),
+                    order=options.screening_fft_order,
+                    radius=options.screening_fft_radius,
+                )
+                logger.info(
+                    f"FFT screening setup took {time.perf_counter() - t0:.2f} s:"
+                    f" grid {self._fft.grid_shape}, padded {self._fft.padded_shape},"
+                    f" {self._fft.near_field_nnz / self.num_edges:.1f} near-field"
+                    f" pairs per edge, {self._fft.stored_bytes / 2**20:.1f} MiB stored."
+                )
+                # Host buffers, kept when the solver arrays move to the GPU.
+                self._fft_areas = self.areas
+                self._fft_A_induced = self.new_A_induced
             if self.use_cupy:
                 self.areas = cupy.asarray(self.areas)
                 self.edge_centers = cupy.asarray(self.edge_centers)
@@ -728,7 +754,13 @@ class TDGLSolver:
         areas = self.areas
         sites = self.sites
         edge_centers = self.edge_centers
-        if use_cupy:
+        if self._fft is not None:
+            if use_cupy:
+                J_site = cupy.asnumpy(J_site)
+            self._fft(J_site, self._fft_areas, self._fft_A_induced)
+            if use_cupy:
+                self.new_A_induced.set(self._fft_A_induced)
+        elif use_cupy:
             threads_per_block = 512
             num_blocks = math.ceil(self.num_edges / threads_per_block)
             get_A_induced_cupy(
