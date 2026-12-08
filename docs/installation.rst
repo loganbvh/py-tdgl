@@ -108,12 +108,25 @@ GPU acceleration
 For users with an NVIDIA or AMD GPU, ``tdgl`` can be accelerated using the `CuPy <https://cupy.dev/>`_ library.
 First install the appropriate version of ``cupy`` for your GPU hardware and driver version
 (see installation instructions `here <https://docs.cupy.dev/en/stable/install.html>`_).
+``cupy`` 14 or newer is required. Older versions can write the link variables to the wrong positions of the sparse
+matrices on meshes with more than about 16 million nonzeros.
 Then set the ``gpu`` attribute of :class:`tdgl.SolverOptions` to ``True``. Setting ``tdgl.SolverOptions.gpu = True``
 means that essentially all portions of the simulation *except* the sparse linear solve used to compute the scalar electric potential
 :math:`\mu(\mathbf{r}, t)` will be performed on the GPU. The sparse linear solve will be performed on the CPU using the solver specified by
 ``tdgl.SolverOptions.sparse_solver`` (by default, ``SuperLU``). One can also perform the sparse linear solve on the GPU using
 ``cupy`` by setting ``tdgl.SolverOptions.sparse_solver = "cupy"``, however emperically it seems that this is slower than
 performing the sparse linear solve on the CPU.
+
+On NVIDIA GPUs, ``tdgl.SolverOptions.sparse_solver = "cudss"`` solves for :math:`\mu` on the GPU with
+`cuDSS <https://developer.nvidia.com/cudss>`_ through `nvmath-python <https://docs.nvidia.com/cuda/nvmath-python/>`_.
+It factors the same system as ``"superlu_sym"`` once, so each time step runs only the solve, and :math:`\mu` stays on
+the GPU. This is usually much faster than the CPU solve on long runs without screening. It requires Python 3.10 or
+newer. Install the packages that match the CUDA major version of your CuPy install:
+
+.. code-block:: bash
+
+  pip install "nvmath-python[cu13]"  # CUDA 13
+  pip install "nvmath-python[cu12]"  # CUDA 12, for GPUs older than compute capability 7.5
 
 .. important::
 

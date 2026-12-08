@@ -17,6 +17,7 @@ class SparseSolver(Enum):
     SUPERLU_SYM: str = "superlu_sym"
     PARDISO_SYM: str = "pardiso_sym"
     CHOLMOD: str = "cholmod"
+    CUDSS: str = "cudss"
 
 
 @dataclass
@@ -44,15 +45,17 @@ class SolverOptions:
         gpu: Use the GPU via CuPy. This option requires a GPU and the
             CuPy Python package, which can be installed via pip.
         sparse_solver: One of ``"superlu"``, ``"umfpack"``, ``"pardiso"``, ``"cupy"``, ``"superlu_sym"``,
-            ``"pardiso_sym"``, or ``"cholmod"``. The ``_sym`` solvers and ``"cholmod"`` factor the symmetric
-            (area-weighted) form of the scalar-potential Laplacian with one site pinned to remove its constant null
-            space, so ``mu`` differs from the other solvers by a constant, which only rotates the global phase of
-            ``psi``. ``"cholmod"`` is a sparse Cholesky factorization and requires scikit-sparse >= 0.5.
+            ``"pardiso_sym"``, ``"cholmod"``, or ``"cudss"``. The ``_sym`` solvers, ``"cholmod"``, and ``"cudss"``
+            factor the symmetric (area-weighted) form of the scalar-potential Laplacian with one site pinned to
+            remove its constant null space, so ``mu`` differs from the other solvers by a constant, which only
+            rotates the global phase of ``psi``.
+            ``"cholmod"`` is a sparse Cholesky factorization and requires scikit-sparse >= 0.5.
             ``"umfpack"`` requires suitesparse, which can be installed via conda,
-            and scikit-umfpack, which can be installed via pip. ``"pardiso"``
-            requires an Intel CPU and the pypardiso package, which can be
-            installed via pip or conda. ``"cupy"`` requires a GPU and the
-            CuPy Python package, which can be installed via pip.
+            and scikit-umfpack, which can be installed via pip.
+            ``"pardiso"`` requires an Intel CPU and the pypardiso package, which can be installed via pip or conda.
+            ``"cupy"`` requires a GPU and the CuPy Python package, which can be installed via pip.
+            ``"cudss"`` factors the ``"superlu_sym"`` system once on the GPU with NVIDIA cuDSS, so ``mu`` stays on the GPU.
+            It requires ``gpu=True`` and the nvmath-python package with cuDSS.
         field_units: The units for magnetic fields.
         current_units: The units for currents.
         pause_on_interrupt: Pause the simulation in the event of a ``KeyboardInterrupt``.
@@ -205,3 +208,7 @@ class SolverOptions:
                     "SparseSolver.CUPY requires SolverOptions.gpu = True,"
                     " and therefore requires a GPU and the CuPy Python package."
                 )
+        if self.sparse_solver is SparseSolver.CUDSS and not self.gpu:
+            raise SolverOptionsError(
+                "SparseSolver.CUDSS requires SolverOptions.gpu = True."
+            )

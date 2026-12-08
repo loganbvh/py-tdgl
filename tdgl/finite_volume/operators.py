@@ -13,6 +13,11 @@ else:
     from cupyx.scipy.sparse.linalg import factorized  # type: ignore
 
 try:
+    import nvmath.sparse.advanced  # type: ignore
+except ImportError:
+    nvmath = None
+
+try:
     import pypardiso  # type: ignore
 except ImportError:
     pypardiso = None
@@ -24,46 +29,6 @@ except ImportError:
 
 from ..solver.options import SolverOptionsError, SparseSolver
 from .mesh import Mesh
-
-
-def _get_spmatrix_offsets_cupy(spmatrix, i, j):
-    """Calculates the sparse matrix offsets for a set of rows ``i`` and columns ``j``."""
-    # See _set_many() at
-    # https://github.com/cupy/cupy/blob/5c32e40af32f6f9627e09d47ecfeb7e9281ccab2/cupyx/scipy/sparse/_compressed.py#L525
-    i, j, M, N = spmatrix._prepare_indices(i, j)
-    new_sp = csr_matrix(
-        (
-            cupy.arange(spmatrix.nnz, dtype=cupy.float32),
-            spmatrix.indices,
-            spmatrix.indptr,
-        ),
-        shape=(M, N),
-    )
-    offsets = new_sp._get_arrayXarray(i, j, not_found_val=-1).astype(cupy.int32).ravel()
-    return offsets, (i, j, M, N)
-
-
-def _spmatrix_set_many(spmatrix, i, j, x):
-    """spmatrix.__setitem__()"""
-    if sp.issparse(spmatrix):
-        spmatrix[i, j] = x
-        return
-
-    i, j = spmatrix._swap(i, j)
-    offsets, (i, j, M, N) = _get_spmatrix_offsets_cupy(spmatrix, i, j)
-
-    mask = offsets > -1
-    # update where possible
-    spmatrix.data[offsets[mask]] = x[mask]
-
-    if not mask.all():
-        # only insertions remain
-        mask = ~mask
-        i = i[mask]
-        i[i < 0] += M
-        j = j[mask]
-        j[j < 0] += N
-        spmatrix._insert_many(i, j, x[mask])
 
 
 def build_divergence(mesh: Mesh) -> sp.csr_array:
@@ -303,7 +268,7 @@ def build_symmetric_mu_solve(
     The ``mu`` Laplacian is ``D^-1 K`` with ``D`` the site areas and ``K`` the weighted graph Laplacian, so
     ``(D^-1 K) mu = r`` is ``(-K) mu = -D r`` with ``-K`` symmetric positive semidefinite. Its constant null space is
     removed by pinning ``mu = 0`` at one site, which leaves a positive definite system: an LDL^T-like SuperLU in
-    symmetric mode, a PARDISO Cholesky (mtype 2), or a CHOLMOD Cholesky.
+    symmetric mode, a PARDISO Cholesky (mtype 2), a CHOLMOD Cholesky, or a cuDSS Cholesky on the GPU.
     """
     edges = mesh.edge_mesh.edges
     n = len(mesh.sites)
@@ -320,6 +285,8 @@ def build_symmetric_mu_solve(
     S = sp.csc_matrix((vals, (rows, cols)), shape=(n, n))
     areas = mesh.areas
 
+    if sparse_solver is SparseSolver.CUDSS:
+        return build_cudss_mu_solve(S, areas, pin)
     if sparse_solver is SparseSolver.PARDISO_SYM:
         inner = PardisoSolve(sp.triu(S, format="csr"), mtype=2)
     elif sparse_solver is SparseSolver.CHOLMOD:
@@ -344,6 +311,36 @@ def build_symmetric_mu_solve(
         b = -areas * rhs
         b[pin] = 0.0
         return inner(b)
+
+    return solve
+
+
+def build_cudss_mu_solve(S: sp.spmatrix, areas: np.ndarray, pin: int) -> Callable:
+    """GPU solve of the pinned system ``S``, factored once with cuDSS. Takes and returns CuPy arrays."""
+    if cupy is None or nvmath is None:
+        raise SolverOptionsError(
+            "SparseSolver.CUDSS requires the CuPy and nvmath-python Python packages,"
+            " which are not installed. Install nvmath-python with"
+            " 'pip install nvmath-python[cu13]' or '[cu12]' to match your CuPy."
+        )
+    adv = nvmath.sparse.advanced
+    b = cupy.zeros(S.shape[0], dtype=float)
+    solver = adv.DirectSolver(
+        csr_matrix(sp.csr_matrix(S)),
+        b,
+        options=adv.DirectSolverOptions(
+            sparse_system_type=adv.DirectSolverMatrixType.SPD
+        ),
+    )
+    solver.plan()
+    solver.factorize()
+    areas = cupy.asarray(areas)
+
+    def solve(rhs):
+        # The solver reads b in place and returns its own output buffer.
+        b[...] = -areas * rhs
+        b[pin] = 0.0
+        return solver.solve().copy()
 
     return solve
 
@@ -438,6 +435,7 @@ class MeshOperators:
             SparseSolver.SUPERLU_SYM,
             SparseSolver.PARDISO_SYM,
             SparseSolver.CHOLMOD,
+            SparseSolver.CUDSS,
         ):
             self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
             self.mu_laplacian_lu = None
@@ -503,8 +501,7 @@ class MeshOperators:
             values = self.gradient_weights * link_variables
             rows = self.gradient_link_rows
             cols = self.gradient_link_cols
-            # self.psi_gradient[rows, cols] = values
-            _spmatrix_set_many(self.psi_gradient, rows, cols, values)
+            self.psi_gradient[rows, cols] = values
             # Update Laplacian for psi
             areas = self.areas
             weights = self.laplacian_weights
@@ -523,8 +520,7 @@ class MeshOperators:
             else:
                 rows = self.laplacian_link_rows
                 cols = self.laplacian_link_cols
-            # self.psi_laplacian[rows, cols] = values
-            _spmatrix_set_many(self.psi_laplacian, rows, cols, values)
+            self.psi_laplacian[rows, cols] = values
 
     def psi_laplacian_csr(self) -> sp.csr_array:
         """The psi Laplacian as CSR, rebuilt only after the link variables change."""
