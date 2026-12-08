@@ -77,6 +77,8 @@ def test_cholmod_missing_raises(monkeypatch):
     monkeypatch.setitem(sys.modules, "sksparse.cholmod", None)
     with pytest.raises(SolverOptionsError, match="scikit-sparse"):
         tdgl.SolverOptions(solve_time=1, sparse_solver="cholmod").validate()
+
+
 def test_cudss_requires_gpu():
     options = tdgl.SolverOptions(solve_time=1, sparse_solver="cudss")
     with pytest.raises(SolverOptionsError, match="requires SolverOptions.gpu"):
