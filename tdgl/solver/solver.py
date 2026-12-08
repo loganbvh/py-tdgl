@@ -377,6 +377,13 @@ class TDGLSolver:
                 self.edge_centers = cupy.asarray(self.edge_centers)
                 self.sites = cupy.asarray(self.sites)
                 self.new_A_induced = cupy.asarray(self.new_A_induced)
+                # Mesh.get_quantity_on_site copies these to the device on every call.
+                edge_mesh = mesh.edge_mesh
+                self._site_vertices = cupy.asarray(
+                    np.concatenate([edge_mesh.edges[:, 0], edge_mesh.edges[:, 1]])
+                )
+                self._site_counts = cupy.bincount(self._site_vertices)
+                self._edge_directions = cupy.asarray(edge_mesh.normalized_directions)
 
         # Running list of the max abs change in |psi|^2 between subsequent solve steps.
         # This list is used to calculate the adaptive time step.
@@ -727,6 +734,17 @@ class TDGLSolver:
         )
         return mu, supercurrent, normal_current
 
+    def _current_density_on_sites_gpu(self, current_density):
+        """Mesh.get_quantity_on_site with the mesh arrays kept on the device."""
+        vertices = self._site_vertices
+        flux_x = current_density * self._edge_directions[:, 0]
+        flux_y = current_density * self._edge_directions[:, 1]
+        x_values = cupy.concatenate([flux_x, flux_x])
+        y_values = cupy.concatenate([flux_y, flux_y])
+        x_group_values = cupy.bincount(vertices, weights=x_values) / self._site_counts
+        y_group_values = cupy.bincount(vertices, weights=y_values) / self._site_counts
+        return cupy.array([x_group_values, y_group_values]).T / 2
+
     def get_induced_vector_potential(
         self,
         current_density: np.ndarray,
@@ -754,7 +772,10 @@ class TDGLSolver:
         alpha = options.screening_step_size
         beta = options.screening_step_drag
         # Evaluate the induced vector potential.
-        J_site = mesh.get_quantity_on_site(current_density, use_cupy=use_cupy)
+        if use_cupy:
+            J_site = self._current_density_on_sites_gpu(current_density)
+        else:
+            J_site = mesh.get_quantity_on_site(current_density)
         areas = self.areas
         sites = self.sites
         edge_centers = self.edge_centers
