@@ -85,3 +85,7 @@ def test_fft_screening_matches_direct(screened_bar):
 def test_fft_invalid_options(kwargs):
     with pytest.raises(SolverOptionsError):
         tdgl.SolverOptions(solve_time=1, **kwargs).validate()
+
+
+def test_fft_is_the_default_method():
+    assert tdgl.SolverOptions(solve_time=1).screening_method == "fft"

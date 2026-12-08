@@ -77,11 +77,13 @@ class SolverOptions:
         implicit_rtol: Relative residual tolerance of the implicit solve.
         implicit_maxiter: Iteration limit of the implicit solve.
         screening_method: How to evaluate the induced vector potential when ``include_screening`` is True.
-            ``"direct"`` sums over all site and edge pairs, which costs time proportional to their product.
-            ``"fft"`` uses a precorrected FFT: it spreads the currents onto a uniform grid, convolves them with
-            ``1 / r`` by FFT, and replaces the grid's value with the exact sum for nearby site and edge pairs.
-            Its cost grows as ``N log N`` in the mesh size, after a one-time setup. It runs on the CPU, so with
-            ``gpu=True`` it copies the current density to the host and the result back at each screening iteration.
+            ``"fft"`` (the default) uses a precorrected FFT. It spreads the currents onto a uniform grid,
+            convolves them with ``1 / r`` by FFT, and replaces the grid value with the exact sum for nearby site
+            and edge pairs. After a one-time setup, its cost grows as ``N log N`` in the mesh size. With the
+            default settings it agrees with the direct sum to about 1e-8 of the largest value, and it stores about
+            3 kB per site. It runs on the CPU, so with ``gpu=True`` it copies the current density to the host and
+            the result back at each screening iteration. ``"direct"`` sums over all site and edge pairs. It is
+            exact, but its cost is proportional to the product of the numbers of sites and edges.
         screening_fft_spacing: Grid spacing of the ``"fft"`` method, relative to the mean site spacing
             ``sqrt(mean(mesh.areas))``. A smaller spacing stores fewer near-field pairs but uses a larger grid.
         screening_fft_order: Nodes per dimension of the ``"fft"`` interpolation stencil. A higher order is
@@ -118,7 +120,7 @@ class SolverOptions:
     implicit_laplacian: bool = False
     implicit_rtol: float = 1e-10
     implicit_maxiter: int = 1000
-    screening_method: str = "direct"
+    screening_method: str = "fft"
     screening_fft_spacing: float = 0.35
     screening_fft_order: int = 8
     screening_fft_radius: int = 10
