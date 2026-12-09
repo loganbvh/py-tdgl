@@ -373,3 +373,177 @@ class FFTInducedVectorPotential:
         phi = scipy.fft.irfft2(rho_hat, s=self.padded_shape, workers=workers)
         _gather(phi, self._tgt_base, self._tgt_w, self.order, A_induced)
         _add_csr_matvec(*self._near, q, A_induced)
+
+
+_CUPY_FFT_KERNELS = r"""
+extern "C" __global__ void spread_csr(
+    const long long* indptr, const int* indices, const double* data,
+    const double* q, const int rows, const int ny, const int py, const long long plane,
+    double* rho)
+{
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    double s0 = 0.0, s1 = 0.0;
+    for (long long k = indptr[r]; k < indptr[r + 1]; k++) {
+        int j = indices[k];
+        double w = data[k];
+        s0 += w * q[2 * j];
+        s1 += w * q[2 * j + 1];
+    }
+    long long o = (long long)(r / ny) * py + r % ny;
+    rho[o] = s0;
+    rho[plane + o] = s1;
+}
+
+extern "C" __global__ void gather_near(
+    const long long* base, const double* weights, const int order,
+    const double* phi, const int py, const long long plane,
+    const long long* indptr, const int* indices, const double* data,
+    const double* q, const int m, double* out)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m) return;
+    long long bx = base[2 * i], by = base[2 * i + 1];
+    const double* wx = weights + (long long)i * 2 * order;
+    const double* wy = wx + order;
+    double g[2];
+    for (int c = 0; c < 2; c++) {
+        double s = 0.0;
+        for (int a1 = 0; a1 < order; a1++) {
+            const double* row = phi + c * plane + (bx + a1) * py + by;
+            double t = 0.0;
+            for (int a2 = 0; a2 < order; a2++) {
+                t += wy[a2] * row[a2];
+            }
+            s += wx[a1] * t;
+        }
+        g[c] = s;
+    }
+    double s0 = 0.0, s1 = 0.0;
+    for (long long k = indptr[i]; k < indptr[i + 1]; k++) {
+        int j = indices[k];
+        double w = data[k];
+        s0 += w * q[2 * j];
+        s1 += w * q[2 * j + 1];
+    }
+    out[2 * i] = g[0] + s0;
+    out[2 * i + 1] = g[1] + s1;
+}
+"""
+
+
+class CupyFFTInducedVectorPotential:
+    """Evaluates :class:`FFTInducedVectorPotential` on the GPU.
+
+    The setup stays on the CPU. This class copies its arrays to the device once,
+    so each evaluation keeps the current density and the result on the device.
+    The spread is a gather over a precomputed grid-node by site matrix, and the
+    near-field correction is fused with the interpolation back to the edges, so
+    every output is a fixed-order sum and the result is deterministic.
+
+    Args:
+        op: The CPU operator whose setup to reuse.
+    """
+
+    def __init__(self, op: FFTInducedVectorPotential):
+        import scipy.sparse as sp
+
+        if cupy is None:
+            raise RuntimeError("CupyFFTInducedVectorPotential requires CuPy.")
+        self.order = op.order
+        self.grid_shape = op.grid_shape
+        self.padded_shape = op.padded_shape
+        nx, ny = self.grid_shape
+        px, py = self.padded_shape
+        src_base, src_w, order, _, _, _ = op._src
+        n = src_base.shape[0]
+        # Row (bx + b1) * ny + by + b2 holds the stencil weight of every site there.
+        b1, b2 = np.meshgrid(np.arange(order), np.arange(order), indexing="ij")
+        rows = (src_base[:, 0, None, None] + b1) * ny + src_base[:, 1, None, None] + b2
+        data = src_w[:, 0, :, None] * src_w[:, 1, None, :]
+        cols = np.broadcast_to(np.arange(n)[:, None, None], rows.shape)
+        spread = sp.csr_matrix(
+            (data.ravel(), (rows.ravel(), cols.ravel())), shape=(nx * ny, n)
+        )
+        spread.sort_indices()
+
+        def csr_to_device(indptr, indices, data):
+            return (
+                cupy.asarray(indptr, dtype=cupy.int64),
+                cupy.asarray(indices, dtype=cupy.int32),
+                cupy.asarray(data, dtype=cupy.float64),
+            )
+
+        self._spread = csr_to_device(spread.indptr, spread.indices, spread.data)
+        self._near = csr_to_device(*op._near)
+        self._tgt_base = cupy.asarray(op._tgt_base, dtype=cupy.int64)
+        self._tgt_w = cupy.asarray(op._tgt_w, dtype=cupy.float64)
+        self._kernel_hat = cupy.asarray(op._kernel_hat)
+        # Spread writes only the top-left (nx, ny) block, so the padding stays zero.
+        self._rho = cupy.zeros((2, px, py), dtype=cupy.float64)
+        self._charges = cupy.empty((n, 2), dtype=cupy.float64)
+        module = cupy.RawModule(code=_CUPY_FFT_KERNELS)
+        self._spread_kernel = module.get_function("spread_csr")
+        self._gather_kernel = module.get_function("gather_near")
+
+    @property
+    def stored_bytes(self) -> int:
+        """The device memory held by the precomputed arrays, in bytes."""
+        arrays = [*self._spread, *self._near, self._tgt_base, self._tgt_w]
+        arrays += [self._kernel_hat, self._rho, self._charges]
+        return sum(a.nbytes for a in arrays)
+
+    def __call__(
+        self,
+        J_site: "cupy.ndarray",
+        site_areas: "cupy.ndarray",
+        A_induced: "cupy.ndarray",
+    ) -> None:
+        """Calculates the induced vector potential on the mesh edges.
+
+        Args:
+            J_site: The current density on the sites, shape ``(n, 2)``
+            site_areas: The mesh site areas, shape ``(n, )``
+            A_induced: The C-contiguous output array, shape ``(m, 2)``
+        """
+        import cupyx.scipy.fft
+
+        threads = 256
+        nx, ny = self.grid_shape
+        px, py = self.padded_shape
+        plane = np.int64(px * py)
+        q = cupy.multiply(J_site, site_areas[:, None], out=self._charges)
+        rows = nx * ny
+        self._spread_kernel(
+            ((rows + threads - 1) // threads,),
+            (threads,),
+            (
+                *self._spread,
+                q,
+                np.int32(rows),
+                np.int32(ny),
+                np.int32(py),
+                plane,
+                self._rho,
+            ),
+        )
+        rho_hat = cupyx.scipy.fft.rfft2(self._rho)
+        rho_hat *= self._kernel_hat
+        phi = cupyx.scipy.fft.irfft2(rho_hat, s=self.padded_shape)
+        m = A_induced.shape[0]
+        self._gather_kernel(
+            ((m + threads - 1) // threads,),
+            (threads,),
+            (
+                self._tgt_base,
+                self._tgt_w,
+                np.int32(self.order),
+                phi,
+                np.int32(py),
+                plane,
+                *self._near,
+                q,
+                np.int32(m),
+                A_induced,
+            ),
+        )
