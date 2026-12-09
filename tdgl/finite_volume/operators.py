@@ -13,14 +13,19 @@ else:
     from cupyx.scipy.sparse.linalg import factorized  # type: ignore
 
 try:
+    import nvmath.sparse.advanced  # type: ignore
+except ImportError:
+    nvmath = None
+
+try:
     import pypardiso  # type: ignore
 except ImportError:
     pypardiso = None
 
 try:
-    import nvmath.sparse.advanced  # type: ignore
+    from sksparse.cholmod import cho_factor  # type: ignore
 except ImportError:
-    nvmath = None
+    cho_factor = None
 
 from ..solver.options import SolverOptionsError, SparseSolver
 from .mesh import Mesh
@@ -263,7 +268,7 @@ def build_symmetric_mu_solve(
     The ``mu`` Laplacian is ``D^-1 K`` with ``D`` the site areas and ``K`` the weighted graph Laplacian, so
     ``(D^-1 K) mu = r`` is ``(-K) mu = -D r`` with ``-K`` symmetric positive semidefinite. Its constant null space is
     removed by pinning ``mu = 0`` at one site, which leaves a positive definite system: an LDL^T-like SuperLU in
-    symmetric mode, a PARDISO Cholesky (mtype 2), or a cuDSS Cholesky on the GPU.
+    symmetric mode, a PARDISO Cholesky (mtype 2), a CHOLMOD Cholesky, or a cuDSS Cholesky on the GPU.
     """
     edges = mesh.edge_mesh.edges
     n = len(mesh.sites)
@@ -284,6 +289,15 @@ def build_symmetric_mu_solve(
         return build_cudss_mu_solve(S, areas, pin)
     if sparse_solver is SparseSolver.PARDISO_SYM:
         inner = PardisoSolve(sp.triu(S, format="csr"), mtype=2)
+    elif sparse_solver is SparseSolver.CHOLMOD:
+        if cho_factor is None:
+            raise SolverOptionsError(
+                "SparseSolver.CHOLMOD requires scikit-sparse >= 0.5, which is not"
+                " installed. Install it with 'conda install -c conda-forge scikit-sparse'."
+            )
+        # The supernodal factor solved more slowly on 2D meshes.
+        factor = cho_factor(sp.triu(S, format="csc"), supernodal_mode="simplicial")
+        inner = factor.solve
     else:
         lu = sp.linalg.splu(
             S,
@@ -420,6 +434,7 @@ class MeshOperators:
         elif self.sparse_solver in (
             SparseSolver.SUPERLU_SYM,
             SparseSolver.PARDISO_SYM,
+            SparseSolver.CHOLMOD,
             SparseSolver.CUDSS,
         ):
             self.mu_laplacian = sp.csc_matrix(self.mu_laplacian)
