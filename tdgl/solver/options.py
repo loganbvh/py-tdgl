@@ -72,7 +72,7 @@ class SolverOptions:
         screening_step_size: Step size :math:`\\alpha` for Polyak's method.
         screening_step_drag: Drag parameter :math:`\\beta` for Polyak's method.
         fused_kernels: Use the fused numba kernels for the CPU time step instead of NumPy and SciPy products.
-            Ignored with ``gpu=True``.
+            With ``gpu=True``, use fused CuPy kernels for the psi update and the supercurrent instead.
         implicit_laplacian: Treat the covariant Laplacian in the psi update implicitly (linearly implicit Euler,
             solved by Jacobi-preconditioned BiCGSTAB), which removes the explicit stability limit on ``dt``. The
             scheme stays first order and has the same static states (``mu psi = 0`` everywhere), so with a large
