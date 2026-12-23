@@ -992,6 +992,8 @@ class TDGLSolver:
         screening_error = np.inf
         A_induced_vals = [A_induced]
         velocity = [0.0]  # Velocity for Polyak's method
+        old_psi = psi
+        old_mu = mu
         # This loop runs only once if options.include_screening is False
         for screening_iteration in itertools.count():
             if screening_error < options.screening_tolerance:
@@ -1007,7 +1009,7 @@ class TDGLSolver:
             # Adjust the time step and calculate the new the order parameter
             if screening_iteration == 0:
                 # Find a new time step only for the first screening iteration.
-                dt = self.tentative_dt
+                old_dt = self.tentative_dt
 
             if options.include_screening:
                 # Update the link variables in the covariant Laplacian and gradient
@@ -1016,7 +1018,7 @@ class TDGLSolver:
 
             # Update the order parameter using an adaptive time step
             psi, abs_sq_psi, dt = self.adaptive_euler_step(
-                step, psi, old_sq_psi, mu, epsilon, dt
+                step, old_psi, old_sq_psi, old_mu, epsilon, old_dt
             )
             # Update the scalar potential, supercurrent density, and normal current density
             mu, supercurrent, normal_current = self.solve_for_observables(psi, dA_dt)
